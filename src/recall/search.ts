@@ -97,7 +97,8 @@ export async function hybridSearch(
       }
       lap("vec");
     } catch (e) {
-      log.warn("wyszukiwanie wektorowe nieudane, tylko FTS", e);
+      // timeout zapisuje wątek embeddingów raz, z rozbiciem czasu, gdy spóźniony wynik dotrze (embed-client.ts)
+      if ((e as Error)?.name !== "EmbedTimeoutError") log.warn("wyszukiwanie wektorowe nieudane, tylko FTS", e);
       t = performance.now();
     }
   }

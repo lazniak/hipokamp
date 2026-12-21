@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { winPowerShellEnv } from "../util/winps.ts";
 import { parseSddl } from "./keyacl.ts";
 import { TICKET_TTL_MS } from "./viewer-auth.ts";
 
@@ -50,15 +51,15 @@ async function run(
   args: string[],
   timeout = 5000,
   env?: Record<string, string>,
-): Promise<{ status: number | null; stdout: string } | null> {
+): Promise<{ status: number | null; stdout: string; stderr: string } | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const p = Bun.spawn([cmd, ...args], {
       stdin: "ignore",
       stdout: "pipe",
-      stderr: "ignore",
+      stderr: "pipe",
       windowsHide: true,
-      ...(env ? { env: { ...process.env, ...env } } : {}),
+      ...(env ? { env } : {}),
     });
     const late = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
@@ -66,8 +67,8 @@ async function run(
         resolve(null);
       }, timeout);
     });
-    const done = Promise.all([new Response(p.stdout).text(), p.exited]).then(([stdout, status]) =>
-      p.signalCode ? null : { status, stdout },
+    const done = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]).then(
+      ([stdout, stderr, status]) => (p.signalCode ? null : { status, stdout, stderr }),
     );
     return await Promise.race([done, late]);
   } catch {
@@ -109,10 +110,18 @@ export async function readAcl(path: string): Promise<SecInfo> {
     join(SYS32, "WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:HIPOKAMP_ACL_PATH).Sddl"],
     15_000,
-    { HIPOKAMP_ACL_PATH: path },
+    { ...winPowerShellEnv(), HIPOKAMP_ACL_PATH: path },
   );
-  return r?.status === 0 ? parseSecurity(r.stdout) : null;
+  const sec = r?.status === 0 ? parseSecurity(r.stdout) : null;
+  // przyczyna braku odczytu do komunikatu privateDir (T-62: na runnerze CI Get-Acl zawodzi bez limitu czasu)
+  if (!sec)
+    lastAclError = r
+      ? `kod ${r.status}, ${JSON.stringify((r.stderr.trim() || r.stdout.trim()).replace(/\s+/g, " ").slice(0, 300))}`
+      : "limit czasu albo PowerShell się nie uruchomił";
+  return sec;
 }
+/** Przyczyna ostatniego nieudanego `readAcl` (kod wyjścia i początek stderr PowerShella). */
+export let lastAclError = "";
 
 /**
  * Prywatny katalog: właściciel to `sid` albo Administratorzy, wpisy zezwalające tylko dla `sid`, SYSTEM
@@ -160,7 +169,15 @@ export async function privateDir(stateDir: string): Promise<string | null> {
     if (g?.status !== 0) return fail(`icacls /grant: ${g ? `kod ${g.status}` : "limit czasu"}`);
     const i = await run(icacls, [dir, "/inheritance:r"]);
     if (i?.status !== 0) return fail(`icacls /inheritance:r: ${i ? `kod ${i.status}` : "limit czasu"}`);
-    return privateAcl(await readAcl(dir), sid) ? dir : fail("po zmianie ACL katalog nadal nie jest prywatny");
+    // Get-Acl przez PowerShell 5.1 bywa zawodny (kod różny od 0 albo wyjście bez DACL), więc jedna powtórka, a brak
+    // odczytu i ACL bez prywatności mają osobne komunikaty (T-62). Najgorszy przypadek `hipokamp open`: dwa razy 15 s
+    const after = (await readAcl(dir)) ?? (await readAcl(dir));
+    if (!after) return fail(`po zmianie ACL nie da się jej odczytać (Get-Acl: ${lastAclError})`);
+    if (privateAcl(after, sid)) return dir;
+    const aces = after.aces.map((a) => `${a.type};${a.flags};${a.sid}`).join(" ");
+    return fail(
+      `po zmianie ACL katalog nadal nie jest prywatny (właściciel ${after.owner}, chroniony ${after.protected}, wpisy ${aces})`,
+    );
   } catch (e) {
     return fail(String(e));
   }

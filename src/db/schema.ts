@@ -329,6 +329,15 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS ix_sync_status_into ON sync_status(into_gid) WHERE into_gid IS NOT NULL;
   CREATE INDEX IF NOT EXISTS ix_sync_status_by ON sync_status(by_gid) WHERE by_gid IS NOT NULL;
   `,
+  // 9: małe indeksy pokrywające zamiast odczytu grubych wierszy. Wiersz obs_vectors to ok. 1 KB (q8), a wiersz
+  // observations niesie pełną treść, więc sprawdzanie każdego numeru w samej tabeli czytało przy ponad 100 tys. notatek
+  // ok. 150 MB stron i przy zimnej pamięci podręcznej blokowało pętlę workera na dziesiątki sekund (stall-*.jsonl).
+  // ix_vec_created: lista numerów z wektorem (anty-złączenie brakujących wektorów, COUNT(*) w statystykach).
+  // ix_obs_proj_status: numery notatek projektu w danym statusie (filtr trafień FTS bez złączenia z tabelą).
+  `
+  CREATE INDEX IF NOT EXISTS ix_vec_created ON obs_vectors(created_at);
+  CREATE INDEX IF NOT EXISTS ix_obs_proj_status ON observations(project COLLATE NOCASE, status);
+  `,
 ];
 
 /** Tabela wektorów binarnych (sqlite-vec) — wymiar zależy od modelu, więc tworzona dynamicznie. */

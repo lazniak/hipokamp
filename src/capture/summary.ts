@@ -77,6 +77,12 @@ function nextStepsFrom(obs: Observation[]): string | null {
 }
 
 export function buildSessionSummary(repo: Repo, sessionId: string): number | null {
+  // odczyt notatek i zapis pod jedną blokadą zapisu: SessionEnd w wątku głównym workera i nadrabianie w swoim wątku
+  // budują podsumowanie tej samej sesji naraz, a bez niej starszy odczyt mógł nadpisać nowsze podsumowanie
+  return repo.db.transaction(() => summarize(repo, sessionId)).immediate();
+}
+
+function summarize(repo: Repo, sessionId: string): number | null {
   const sess = repo.getSession(sessionId);
   if (!sess) return null;
   const obs = repo

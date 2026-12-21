@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { digestTurn, notificationText } from "../src/capture/digest.ts";
 import { clean, redact, stripPrivate } from "../src/capture/redact.ts";
 import { groupTurns, type Line, promptOf } from "../src/capture/transcript.ts";
 import { isBusyError, retryBusy } from "../src/db/db.ts";
-import { toBits, toQ8 } from "../src/index/embedder.ts";
+import { clipTokens, toBits, toQ8 } from "../src/index/embedder.ts";
 import { buildMatch } from "../src/index/fts.ts";
+import { isHipokampHookCmd, OUR_HOOK } from "../src/install/hookcmd.ts";
 import { baseLevel } from "../src/recall/activation.ts";
 import { selectUnderBudget } from "../src/recall/select.ts";
 import { foldWorkState } from "../src/recall/workstate.ts";
 import { estimateTokens, headline, truncate } from "../src/util/text.ts";
+import { winPowerShellEnv } from "../src/util/winps.ts";
 
 /** Nagłówek klucza PEM sklejany w czasie testu: skaner sekretów przy wysyłce nie widzi go w pliku. */
 const PEM_HEAD = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
@@ -180,10 +183,11 @@ describe("redact", () => {
       }
       return min;
     };
-    // punkt odniesienia: zwykły kod tej samej wielkości; próg 100 ms, przy obciążonej maszynie 4× punkt odniesienia
-    // (cofanie kwadratowe to sekundy albo minuty, więc i tak wychodzi)
+    // punkt odniesienia: zwykły kod tej samej wielkości; próg 300 ms albo 10× punkt odniesienia. Kształty liniowe
+    // kosztują do ok. 5× punkt odniesienia (2026-12-02: KEY="KEY="… 192 ms przy 38 ms, czas ×2 przy wejściu ×2), więc
+    // dawny próg 4× padał na obciążonej stacji; cofanie kwadratowe przy 1 MB to minuty, więc i tak wychodzi
     const base = best(lines('export const STORAGE_KEY = "hipokamp.viewer.theme"; const x = foo(bar, baz);'));
-    const limit = Math.max(100, 4 * base);
+    const limit = Math.max(300, 10 * base);
     const shapes: [string, string][] = [
       ["#define KEY_KEY_…", `#define ${one("KEY_")}`],
       ["#define A_PASS_PASS_…", `#define A${one("_PASS_")}`],
@@ -433,6 +437,21 @@ describe("wektory", () => {
     expect(b.length).toBe(2);
     expect(b[0] & 1).toBe(1);
     expect((b[0] >> 1) & 1).toBe(0);
+  });
+
+  test("przycięcie zapytania do limitu tokenów: głowa 3/4 i ogon 1/4 (T-65)", () => {
+    const ids = Array.from({ length: 1000 }, (_, i) => i);
+    const decode = (part: number[]) => part.join(",");
+    // mieści się albo limit wyłączony: bez zmian, z liczbą tokenów do diagnostyki
+    expect(clipTokens(ids.slice(0, 256), 256, decode)).toEqual({ text: null, tokens: 256 });
+    expect(clipTokens(ids, 0, decode)).toEqual({ text: null, tokens: 1000 });
+    const r = clipTokens(ids, 256, decode);
+    expect(r.tokens).toBe(256);
+    const [head, tail] = r.text!.split("\n");
+    expect(head.split(",").map(Number)).toEqual(ids.slice(0, 192));
+    expect(tail.split(",").map(Number)).toEqual(ids.slice(1000 - 64));
+    // limit 1: sama głowa
+    expect(clipTokens(ids, 1, decode)).toEqual({ text: "0", tokens: 1 });
   });
 });
 
@@ -875,5 +894,38 @@ describe("otwieranie zajętej bazy", () => {
     };
     expect(() => retryBusy(locked, 0, () => {})).toThrow("database is locked");
     expect(calls).toBe(1);
+  });
+});
+
+describe("komenda hooka hipokampa (T-67)", () => {
+  test("hook.ts tej kopii repo rozpoznany przy każdej nazwie katalogu, cudze hook.ts bez „hipokamp” nie", () => {
+    const winOurs = OUR_HOOK.replace(/\//g, "\\");
+    expect(isHipokampHookCmd(`& "C:/bun/bun.exe" "${OUR_HOOK}" stop cursor`)).toBe(true);
+    expect(isHipokampHookCmd(`"bun" "${winOurs}" prompt codex`)).toBe(true);
+    expect(isHipokampHookCmd('"bun" "C:/runner/work/1/hostexecutor/src/hooks/hook.ts" stop cursor')).toBe(
+      OUR_HOOK === "C:/runner/work/1/hostexecutor/src/hooks/hook.ts",
+    );
+    expect(isHipokampHookCmd('"bun" "D:/inne/hipokamp/src/hooks/hook.ts" stop cursor')).toBe(true);
+    expect(isHipokampHookCmd('"node" "D:/inne/narzedzie/hook.js" stop')).toBe(false);
+    // końcówka dłuższej ścieżki to nie nasza kopia (gdy w ścieżce repo jest „hipokamp”, łapie ją i tak stara reguła)
+    expect(isHipokampHookCmd(`"bun" "/x${OUR_HOOK.replace(/^[A-Za-z]:/, "")}" stop cursor`)).toBe(/hipokamp/i.test(OUR_HOOK));
+    expect(isHipokampHookCmd(42)).toBe(false);
+  });
+});
+
+describe("środowisko Windows PowerShell (T-68)", () => {
+  test("PSModulePath z pwsh 7 (w dowolnej wielkości liter) zastąpiony ścieżkami Windows PowerShell, reszta bez zmian", () => {
+    const env = winPowerShellEnv({
+      Path: "C:\\bin",
+      PSMODULEPATH: "C:\\Program Files\\PowerShell\\7\\Modules",
+      SystemRoot: "C:\\Windows",
+      ProgramFiles: "C:\\Program Files",
+      HIPOKAMP_ACL_PATH: "C:\\x",
+    });
+    expect(Object.keys(env).filter((k) => k.toLowerCase() === "psmodulepath")).toEqual(["PSModulePath"]);
+    expect(env.PSModulePath).not.toContain("PowerShell\\7");
+    expect(env.PSModulePath).toContain(join("C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "Modules"));
+    expect(env.PSModulePath).toContain(join("C:\\Program Files", "WindowsPowerShell", "Modules"));
+    expect([env.Path, env.HIPOKAMP_ACL_PATH]).toEqual(["C:\\bin", "C:\\x"]);
   });
 });

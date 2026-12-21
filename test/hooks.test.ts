@@ -20,16 +20,11 @@ import {
 } from "../src/hooks/modes.ts";
 import { OBS_TYPES } from "../src/types.ts";
 import { authed, authedPost, fakeWorker } from "./fixtures/auth.ts";
+import { freePort } from "./fixtures/port.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const HOOK_TS = join(ROOT, "src", "hooks", "hook.ts");
 const home = mkdtempSync(join(tmpdir(), "hipokamp-test-hooks-"));
-const freePort = () => {
-  const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const p = s.port;
-  s.stop(true);
-  return p;
-};
 const PORT = freePort();
 const env: Record<string, string> = {
   ...(process.env as Record<string, string>),

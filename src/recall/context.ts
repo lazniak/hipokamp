@@ -269,7 +269,8 @@ export async function promptContext(
     try {
       [qv] = await embedder.embed([q], "query");
     } catch (e) {
-      log.warn("wektor zapytania nieudany, przypomnienie tylko z FTS", e);
+      // timeout zapisuje wątek embeddingów raz, z rozbiciem czasu, gdy spóźniony wynik dotrze (embed-client.ts)
+      if ((e as Error)?.name !== "EmbedTimeoutError") log.warn("wektor zapytania nieudany, przypomnienie tylko z FTS", e);
     }
     tm.embed += performance.now() - t;
   }

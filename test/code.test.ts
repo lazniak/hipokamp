@@ -4,6 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { outlineText, rangesOf, smartOutline, smartSearch, smartUnfold } from "../src/mcp/code.ts";
 
 const FIX = join(import.meta.dir, "fixtures", "code");
@@ -599,7 +600,8 @@ describe("granice projektu", () => {
   });
 
   test("~/.claude zakryty także wtedy, gdy CLAUDE_CONFIG_DIR wskazuje gdzie indziej (korzeń = katalog domowy)", () => {
-    // sztuczny katalog domowy: os.homedir() czyta USERPROFILE (Windows) albo HOME przy każdym wywołaniu
+    // sztuczny katalog domowy w procesie potomnym: Bun na Linuksie czyta HOME raz przy starcie (os.homedir() nie widzi
+    // późniejszej zmiany process.env.HOME), więc podmiana w tym procesie sprawdzała na CI prawdziwy katalog domowy
     const home = join(base, "home");
     const otherCfg = join(base, "othercfg");
     mkdirSync(join(home, ".claude", "projects", "p", "memory"), { recursive: true });
@@ -610,28 +612,29 @@ describe("granice projektu", () => {
     writeFileSync(join(home, ".claude", "projects", "p", "memory", "MEMORY.md"), "# Pamięć\n\nPIN do bramy 4711.\n");
     writeFileSync(join(home, ".claude", "skills", "s", "scripts", "run.py"), 'def run_skill():\n    return "ok"\n');
     writeFileSync(join(home, "src", "app.ts"), "export function homeApp() {\n  return 1;\n}\n");
-    const keys = ["USERPROFILE", "HOME", "CLAUDE_CONFIG_DIR"] as const;
-    const before = keys.map((k) => process.env[k]);
-    try {
-      process.env.USERPROFILE = home;
-      process.env.HOME = home;
-      for (const cfg of [otherCfg, join(home, ".claude")]) {
-        process.env.CLAUDE_CONFIG_DIR = cfg;
-        const label = cfg === otherCfg ? "othercfg" : "~/.claude";
-        expect([label, smartOutline(".claude/projects/p/memory/MEMORY.md", home)]).toEqual([
-          label,
-          expect.stringContaining("katalog konfiguracji Claude Code"),
-        ]);
-        expect([label, smartSearch("PIN do bramy", {}, home)]).toEqual([label, expect.stringContaining("Brak trafień")]);
-        expect([label, smartSearch("run_skill", {}, home)]).toEqual([label, expect.stringContaining("Brak trafień")]);
-        expect([label, smartSearch("x", { path: ".claude" }, home)]).toEqual([label, expect.stringMatching(/^Odmowa/)]);
-        expect([label, smartSearch("homeApp", {}, home)]).toEqual([label, expect.stringContaining("src/app.ts:1")]);
-      }
-    } finally {
-      keys.forEach((k, i) => {
-        if (before[i] === undefined) delete process.env[k];
-        else process.env[k] = before[i];
+    const script = [
+      `const { smartOutline, smartSearch } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "..", "src", "mcp", "code.ts")).href)});`,
+      `const home = ${JSON.stringify(home)};`,
+      "console.log(JSON.stringify([",
+      '  smartOutline(".claude/projects/p/memory/MEMORY.md", home),',
+      '  smartSearch("PIN do bramy", {}, home),',
+      '  smartSearch("run_skill", {}, home),',
+      '  smartSearch("x", { path: ".claude" }, home),',
+      '  smartSearch("homeApp", {}, home),',
+      "]));",
+    ].join("\n");
+    for (const cfg of [otherCfg, join(home, ".claude")]) {
+      const label = cfg === otherCfg ? "othercfg" : "~/.claude";
+      const p = Bun.spawnSync([process.execPath, "-e", script], {
+        env: { ...(process.env as Record<string, string>), USERPROFILE: home, HOME: home, CLAUDE_CONFIG_DIR: cfg },
       });
+      expect([label, p.exitCode, p.stderr.toString()]).toEqual([label, 0, ""]);
+      const [outline, pin, skill, dotClaude, app] = JSON.parse(p.stdout.toString()) as string[];
+      expect([label, outline]).toEqual([label, expect.stringContaining("katalog konfiguracji Claude Code")]);
+      expect([label, pin]).toEqual([label, expect.stringContaining("Brak trafień")]);
+      expect([label, skill]).toEqual([label, expect.stringContaining("Brak trafień")]);
+      expect([label, dotClaude]).toEqual([label, expect.stringMatching(/^Odmowa/)]);
+      expect([label, app]).toEqual([label, expect.stringContaining("src/app.ts:1")]);
     }
   });
 

@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { freePort } from "./fixtures/port.ts";
 
 const CHILD = "HIPOKAMP_PROJECTS_CHILD";
 
@@ -24,7 +25,7 @@ if (!process.env[CHILD]) {
           CODEX_HOME: join(home, "codex"),
           CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),
           HIPOKAMP_NO_WORKER: "1",
-          HIPOKAMP_PORT: "47993",
+          HIPOKAMP_PORT: String(freePort()),
           [CHILD]: "1",
         },
       });

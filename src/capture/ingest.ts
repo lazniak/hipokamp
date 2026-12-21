@@ -270,6 +270,33 @@ export function ingestTranscript(repo: Repo, req: IngestRequest): IngestResult {
   // tury opisane już przez claude-mem (import): bez drugiej notatki. Dopasowanie po tekście i czasie, nie po numerze
   // (claude-mem numeruje też pobudki pętli i wiadomości agentów, a prompt bez notatki nie jest opisem), zob. match.ts
   const cm = claudeMemDescribed(repo, req.sessionId, turns);
+  // redakcja promptów, digest (redakcja to CPU), odciski zmienionych plików i HEAD gita każdej tury przed transakcją: transakcja trzyma
+  // blokadę zapisu bazy, a wątek główny workera czeka na nią synchronicznie (nadrabianie pisze z osobnego wątku).
+  // Numer promptu zależy od stanu czytanego w transakcji (CAS), więc wpisujemy go tam; digest używa go tylko w prompt_n
+  const prompts = turns.map((t) => clean(t.prompt));
+  const digests = turns.map((turn, i) => {
+    const place = places[i];
+    if (rewound(turn) || isExcludedProject(cfg, place.project) || cm.described.has(turn.key)) return null;
+    // klucze plików od katalogu projektu tury (w podkatalogu bez repo: od katalogu startowego, zob. turnPlace)
+    const d = digestTurn(place.keyCwd === turn.cwd ? turn : { ...turn, cwd: place.keyCwd }, {
+      project: place.project,
+      n: 0,
+      privateTools: cfg.capture.privateTools,
+      maxNarrativeChars: cfg.capture.maxNarrativeChars,
+    });
+    if (d.skip) return d;
+    // odciski plików i HEAD — do wykrywania notatek przeterminowanych przez późniejsze zmiany kodu
+    const fps: Record<string, string> = {};
+    for (const abs of d.modifiedAbs.slice(0, 40)) {
+      const fp = fingerprint(abs);
+      if (fp) fps[fileKey(abs, place.keyCwd)] = fp;
+    }
+    d.obs.fingerprints = Object.keys(fps).length ? fps : null;
+    d.obs.git_head = gitHead(turn.cwd);
+    d.obs.transcript_ref = { path: req.transcriptPath, from: turn.from, to: turn.to };
+    if (req.source === "backfill") d.obs.source = "backfill";
+    return d;
+  });
 
   let n = 0;
   let lastAt = sess.last_activity_at ?? 0;
@@ -321,14 +348,14 @@ export function ingestTranscript(repo: Repo, req: IngestRequest): IngestResult {
           session_id: req.sessionId,
           project,
           n,
-          text: truncate(clean(turn.prompt), 8000),
+          text: truncate(prompts[i], 8000),
           created_at: turn.startedAt || Date.now(),
           source: req.source ?? "live",
         });
       }
       if (n === 1 && turn.kind === "human") {
         db.run("UPDATE sessions SET first_prompt = COALESCE(first_prompt, ?) WHERE id = ?", [
-          truncate(oneLine(clean(turn.prompt)), 500),
+          truncate(oneLine(prompts[i]), 500),
           req.sessionId,
         ]);
       }
@@ -337,13 +364,7 @@ export function ingestTranscript(repo: Repo, req: IngestRequest): IngestResult {
         out.skipped++;
         continue;
       }
-      // klucze plików od katalogu projektu tury (w podkatalogu bez repo: od katalogu startowego, zob. turnPlace)
-      const d = digestTurn(place.keyCwd === turn.cwd ? turn : { ...turn, cwd: place.keyCwd }, {
-        project,
-        n,
-        privateTools: cfg.capture.privateTools,
-        maxNarrativeChars: cfg.capture.maxNarrativeChars,
-      });
+      const d = digests[i]!;
       if (d.cited.length) {
         const at = turn.endedAt || Date.now();
         const seen = seenInSession(db, req.sessionId, d.cited, at);
@@ -353,16 +374,7 @@ export function ingestTranscript(repo: Repo, req: IngestRequest): IngestResult {
         out.skipped++;
         continue;
       }
-      // odciski plików i HEAD — do wykrywania notatek przeterminowanych przez późniejsze zmiany kodu
-      const fps: Record<string, string> = {};
-      for (const abs of d.modifiedAbs.slice(0, 40)) {
-        const fp = fingerprint(abs);
-        if (fp) fps[fileKey(abs, place.keyCwd)] = fp;
-      }
-      d.obs.fingerprints = Object.keys(fps).length ? fps : null;
-      d.obs.git_head = gitHead(turn.cwd);
-      d.obs.transcript_ref = { path: req.transcriptPath, from: turn.from, to: turn.to };
-      if (req.source === "backfill") d.obs.source = "backfill";
+      d.obs.prompt_n = n;
       const r = repo.insertObservation(d.obs, d.entities);
       if (r.duplicateOf) out.duplicates++;
       else out.inserted.push(r.id);

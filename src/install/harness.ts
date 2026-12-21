@@ -5,6 +5,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { join, resolve } from "node:path";
 import { codexHome } from "../capture/codex.ts";
 import { paths } from "../config.ts";
+import { winPowerShellEnv } from "../util/winps.ts";
+import { isHipokampHookCmd } from "./hookcmd.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const TASK = "hipokamp-worker";
@@ -22,9 +24,7 @@ const CODEX_EVENTS: { event: string; arg: string; timeout: number; matcher?: str
   { event: "Stop", arg: "stop", timeout: 30 },
 ];
 
-const isOurs = (group: any) =>
-  Array.isArray(group?.hooks) &&
-  group.hooks.some((h: any) => typeof h?.command === "string" && /hipokamp/i.test(h.command) && /hook\.ts/.test(h.command));
+const isOurs = (group: any) => Array.isArray(group?.hooks) && group.hooks.some((h: any) => isHipokampHookCmd(h?.command));
 
 function backupFile(src: string, name: string, log: Log): void {
   const dir = join(paths.backups(), new Date().toISOString().replace(/[:.]/g, "-"));
@@ -152,6 +152,7 @@ function powershell(script: string, dryRun: boolean, log: Log): boolean {
     encoding: "utf8",
     windowsHide: true,
     timeout: 60_000,
+    env: winPowerShellEnv(),
   });
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
   if (r.status !== 0 && out) log(out.split("\n").slice(-4).join("\n"));
@@ -175,7 +176,9 @@ export function installAutostart(o: { dryRun: boolean; log: Log; bunPath?: strin
     [
       `$a = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ${psq(args)}`,
       "$t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME",
-      "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0",
+      // -Priority 5: domyślne 7 to klasa BelowNormal z niskim priorytetem I/O i pamięci; strony bazy workera wypadały
+      // pierwsze z pamięci podręcznej, a hooki czekały na odczyty (worker podniesiony przez hook ma priorytet normalny)
+      "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -Priority 5",
       `Register-ScheduledTask -TaskName ${psq(TASK)} -Action $a -Trigger $t -Settings $s -Description 'hipokamp: worker pamięci przy logowaniu' -Force | Out-Null`,
     ].join("; "),
     o.dryRun,

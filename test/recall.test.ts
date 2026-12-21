@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { freePort } from "./fixtures/port.ts";
 
 const CHILD = "HIPOKAMP_RECALL_CHILD";
 
@@ -34,7 +35,7 @@ if (!process.env[CHILD]) {
           CODEX_HOME: join(home, "codex"),
           CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),
           HIPOKAMP_NO_WORKER: "1",
-          HIPOKAMP_PORT: "47991",
+          HIPOKAMP_PORT: String(freePort()),
           [CHILD]: "1",
         },
       });
@@ -65,7 +66,7 @@ if (!process.env[CHILD]) {
   const S = await import("../src/core/supersede.ts");
   const { remember } = await import("../src/core/remember.ts");
   const { sleep, sleepStatus } = await import("../src/consolidate/sleep.ts");
-  const { ftsSearch } = await import("../src/index/fts.ts");
+  const { buildMatch, ftsSearch } = await import("../src/index/fts.ts");
   const { toBits, toQ8 } = await import("../src/index/embedder.ts");
   const { vectorSearch } = await import("../src/index/vectors.ts");
   const { promptContext } = await import("../src/recall/context.ts");
@@ -948,6 +949,91 @@ if (!process.env[CHILD]) {
       const all = ftsSearch(repo.db, "kopie bazy trzymamy", { project: "p", includeArchived: true }).map((h) => h.id);
       expect(all.sort()).toEqual([a.id, b.id].sort());
       expect(obsLine(repo.getObservation(a.id)!)).toContain(`(superseded → #${b.id})`);
+    });
+
+    test("FTS bez złączenia (projekt, wykluczony projekt, status) daje te same trafienia co złączenie z tabelą", () => {
+      const repo = memRepo();
+      const words = ["kolejka", "restart", "workera", "baza", "wektory", "hooki", "pamięć", "sesja", "indeks", "zapis"];
+      const projects = ["Alpha", "beta", "gamma"];
+      const ids: number[] = [];
+      for (let i = 0; i < 90; i++) {
+        const text = `${words[i % 10]} ${words[(i * 7) % 10]} ${words[(i * 3) % 10]} notatka ${i}`;
+        ids.push(remember(repo, { project: projects[i % 3], text }).id);
+      }
+      for (const [k, id] of ids.entries()) {
+        if (k % 11 === 0) repo.setStatus(id, "archived");
+        else if (k % 13 === 0) repo.setStatus(id, "superseded", { supersededBy: ids[0] });
+        else if (k % 17 === 0) repo.setStatus(id, "merged", { mergedInto: ids[0] });
+      }
+      // Odniesienie to dawne złączenie z jawnym kluczem remisu (id malejąco), jak w ftsByIndex: dawny SQL zwracał remisy
+      // BM25 w kolejności nieokreślonej, więc przy cięciu limitem zbiór mógł się różnić tylko o notatki z równym wynikiem.
+      // wiersz usunięty z pominięciem sprzątania: trafienie FTS bez notatki nie może wrócić
+      repo.db.run("DELETE FROM observations WHERE id = ?", [ids[5]]);
+      const legacy = (q: string, where: string, ...p: string[]) =>
+        (
+          repo.db
+            .query(
+              `SELECT o.id id, bm25(observations_fts, 4.0, 1.5, 1.0, 1.6, 2.0, 1.3) s FROM observations_fts
+               JOIN observations o ON o.id = observations_fts.rowid WHERE observations_fts MATCH ? AND ${where}`,
+            )
+            .all(buildMatch(q)!, ...p) as { id: number; s: number }[]
+        )
+          .sort((a, b) => a.s - b.s || b.id - a.id)
+          .map((r) => r.id);
+      const act = "o.status IN ('active')";
+      const arch = "o.status IN ('active','archived','superseded')";
+      for (const q of ["kolejka restart", "wektory hooki baza", "pamięć sesja zapis indeks"]) {
+        const got = (o: Parameters<typeof ftsSearch>[2]) => ftsSearch(repo.db, q, { limit: 200, ...o }).map((h) => h.id);
+        expect(got({ project: "alpha" })).toEqual(legacy(q, `${act} AND o.project = ? COLLATE NOCASE`, "alpha"));
+        expect(got({ project: "BETA", includeArchived: true })).toEqual(
+          legacy(q, `${arch} AND o.project = ? COLLATE NOCASE`, "BETA"),
+        );
+        expect(got({ excludeProject: "Alpha" })).toEqual(legacy(q, `${act} AND o.project != ? COLLATE NOCASE`, "Alpha"));
+        expect(got({})).toEqual(legacy(q, act));
+        expect(got({ includeArchived: true })).toEqual(legacy(q, arch));
+        expect(got({ project: "gamma", excludeProject: "gamma" })).toEqual([]);
+        expect(got({}).length).toBeGreaterThan(0);
+        expect(got({})).not.toContain(ids[5]);
+        // limit mniejszy niż liczba trafień: czołówka tej samej kolejności
+        expect(ftsSearch(repo.db, q, { limit: 3 }).map((h) => h.id)).toEqual(legacy(q, act).slice(0, 3));
+      }
+    });
+
+    test("kolejka wektorów: okno najnowszych notatek widzi tylko je, pełny przegląd i licznik wszystkie", () => {
+      const repo = new Repo(openDb({ path: file("missing-vec.db"), vectors: false }));
+      const ids = Array.from({ length: 12 }, (_, i) => remember(repo, { project: "p", text: `Notatka do wektora ${i}` }).id);
+      const q8 = new Int8Array(4);
+      for (const id of ids.slice(0, 10)) repo.putVector(id, "p", "test", q8, new Uint8Array(1), false);
+      // brak: najstarsza (ids[0] po usunięciu wektora) i dwie najnowsze
+      repo.deleteVector(ids[0]);
+      repo.setStatus(ids[11], "archived");
+      expect(repo.countMissingVectors()).toBe(3);
+      expect(repo.missingVectors(10).map((r) => r.id)).toEqual([ids[11], ids[10], ids[0]]);
+      expect(repo.missingVectors(1).map((r) => r.id)).toEqual([ids[11]]);
+      expect(repo.missingVectors(10, { recent: 4 }).map((r) => r.id)).toEqual([ids[11], ids[10]]);
+      // scalona notatka nie potrzebuje wektora
+      repo.setStatus(ids[10], "merged", { mergedInto: ids[1] });
+      expect(repo.countMissingVectors()).toBe(2);
+      expect(repo.missingVectors(10, { recent: 4 }).map((r) => r.id)).toEqual([ids[11]]);
+      // lista pełnego przeglądu i partia po numerach z niej
+      expect(repo.missingVectorIds()).toEqual([ids[11], ids[0]]);
+      expect(repo.missingVectors(10, { ids: [ids[0], ids[1], ids[10]] }).map((r) => r.id)).toEqual([ids[0]]);
+      expect(repo.missingVectors(10, { ids: [] })).toEqual([]);
+      // notatka z synchronizacji (przestrzeń numerów innego urządzenia, wyżej niż własny licznik) nie wypycha z okna
+      // nowej tury tej maszyny; sama jest poza oknem i czeka na pełny przegląd (notify({ full: true }) po pobraniu)
+      const foreign = 2 * 10 ** 8 + 1;
+      repo.db.run("CREATE TEMP TABLE obc AS SELECT * FROM observations WHERE id = ?", [ids[1]]);
+      repo.db.run("UPDATE obc SET id = ?, title = 'Z laptopa', status = 'active', turn_key = NULL", [foreign]);
+      repo.db.run("INSERT INTO observations SELECT * FROM obc");
+      repo.db.run("UPDATE sqlite_sequence SET seq = ? WHERE name = 'observations'", [ids[11]]);
+      expect(repo.missingVectors(10, { recent: 4 }).map((r) => r.id)).toEqual([ids[11]]);
+      expect(repo.missingVectorIds()).toEqual([foreign, ids[11], ids[0]]);
+      // indeks z migracji 9 jest na miejscu; bez niego zapytania działają bez wskazówki INDEXED BY
+      expect(repo.db.query("SELECT name FROM sqlite_master WHERE name = 'ix_vec_created'").get()).not.toBeNull();
+      repo.db.run("DROP INDEX ix_vec_created");
+      const bare = new Repo(repo.db);
+      expect(bare.countMissingVectors()).toBe(3);
+      expect(bare.missingVectors(1).map((r) => r.id)).toEqual([foreign]);
     });
 
     test("CLI supersede --dry-run pokazuje plan bez zapisu, --ids zastępuje tylko wskazane, bez flag wszystkie", () => {

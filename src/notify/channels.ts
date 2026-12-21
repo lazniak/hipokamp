@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { DATA_DIR, type NotifyConfig } from "../config.ts";
 import { loopbackFetch } from "../util/net.ts";
 import { truncate } from "../util/text.ts";
+import { winPowerShellEnv } from "../util/winps.ts";
 // tylko typ: notify.ts importuje kanały, odwrotny import wartości dałby cykl
 import type { NotifyMessage } from "./notify.ts";
 
@@ -71,7 +72,7 @@ $n.Dispose()
 `;
 
 /** Wywołanie toastu: argumenty PowerShella (skrypt w -EncodedCommand) i stdin z treścią. */
-export function toastInvocation(msg: NotifyMessage): { cmd: string[]; stdin: string } {
+export function toastInvocation(msg: NotifyMessage): { cmd: string[]; stdin: string; env: Record<string, string> } {
   const script = Buffer.from(TOAST_PS, "utf16le").toString("base64");
   // limity dymka Windows: tytuł 63 znaki, tekst 255
   const data = { title: truncate(msg.title, 63), text: truncate(msg.text, 250) };
@@ -88,6 +89,7 @@ export function toastInvocation(msg: NotifyMessage): { cmd: string[]; stdin: str
       script,
     ],
     stdin: Buffer.from(JSON.stringify(data), "utf8").toString("base64"),
+    env: winPowerShellEnv(),
   };
 }
 
@@ -107,8 +109,8 @@ async function drainHead(stream: ReadableStream<Uint8Array>, max = 4096): Promis
 }
 
 /** Uruchamia proces z treścią na stdin, czeka na koniec z limitem czasu; kod różny od 0 to błąd. */
-export async function runWithStdin(cmd: string[], stdin: string, timeoutMs: number): Promise<void> {
-  const p = Bun.spawn({ cmd, stdin: "pipe", stdout: "ignore", stderr: "pipe", windowsHide: true });
+export async function runWithStdin(cmd: string[], stdin: string, timeoutMs: number, env?: Record<string, string>): Promise<void> {
+  const p = Bun.spawn({ cmd, stdin: "pipe", stdout: "ignore", stderr: "pipe", windowsHide: true, ...(env ? { env } : {}) });
   // stderr czytany od razu, równolegle z czekaniem (Bun i tak buforuje potok, więc chodzi o kolejność i pamięć,
   // nie o zawieszenie procesu)
   const err = drainHead(p.stderr);
@@ -134,7 +136,7 @@ export async function runWithStdin(cmd: string[], stdin: string, timeoutMs: numb
 async function toastChannel(msg: NotifyMessage): Promise<void> {
   if (process.platform !== "win32") throw new Error("toast tylko na Windows (użyj kanału command, np. notify-send)");
   const t = toastInvocation(msg);
-  await runWithStdin(t.cmd, t.stdin, TOAST_TIMEOUT_MS);
+  await runWithStdin(t.cmd, t.stdin, TOAST_TIMEOUT_MS, t.env);
 }
 
 async function commandChannel(msg: NotifyMessage, cfg: NotifyConfig): Promise<void> {

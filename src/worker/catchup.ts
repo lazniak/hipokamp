@@ -4,12 +4,11 @@
 import { pruneOpencodeTranscripts } from "../capture/harnesses.ts";
 import { ingestTranscript } from "../capture/ingest.ts";
 import { buildSessionSummary } from "../capture/summary.ts";
-import { refreshConfig } from "../config.ts";
+import { paths, refreshConfig } from "../config.ts";
 import { getMeta, setMeta } from "../db/db.ts";
 import type { Repo } from "../db/repo.ts";
 import { lastTurnFinal, listTranscripts } from "../importers/backfill.ts";
 import { log } from "../log.ts";
-import { breathe } from "../util/slice.ts";
 
 /**
  * Klucz w meta: pliki, w których ostatnia próba nic nie przesunęła (tura w toku), jako ścieżka → rozmiar i tryb
@@ -30,27 +29,20 @@ function loadWaiting(repo: Repo): { raw: string; map: Map<string, string> } {
   }
 }
 
-type CatchUpOpts = { windowHours?: number; quietMin?: number; maxFiles?: number };
-type CatchUpResult = { files: number; inserted: number; summaries: number };
+export type CatchUpOpts = { windowHours?: number; quietMin?: number; maxFiles?: number };
+export type CatchUpResult = { files: number; inserted: number; summaries: number };
 
-/** Okno odczytu jednego kroku: krok trwa dziesiątki ms, a plik i tak przechodzi do 24 MB na przebieg. */
+/** Okno odczytu jednego kroku (pamięć jednego odczytu); plik i tak przechodzi do 24 MB na przebieg. */
 const STEP_BYTES = 1024 * 1024;
 const PASS_BYTES = 24 * 1024 * 1024;
 
+/**
+ * Cały przebieg synchronicznie: CLI, testy i wątek nadrabiania (catchup-thread.ts). Worker woła catchUpInThread:
+ * przebieg czyta katalogi transkryptów (stat każdego pliku), okna transkryptów i pliki zmienione w turach (odciski),
+ * a na zimnym dysku, zaraz po starcie workera, to sekundy I/O, których oddechy między krokami nie tną.
+ */
 export function catchUp(repo: Repo, opts: CatchUpOpts = {}): CatchUpResult {
   const res = { files: 0, inserted: 0, summaries: 0 };
-  for (const _ of steps(repo, opts, res));
-  return res;
-}
-
-/** Wersja dla workera: po każdym oknie transkryptu oddaje sterowanie pętli zdarzeń (hooki nie czekają na przebieg). */
-export async function catchUpSliced(repo: Repo, opts: CatchUpOpts = {}): Promise<CatchUpResult> {
-  const res = { files: 0, inserted: 0, summaries: 0 };
-  for (const _ of steps(repo, opts, res)) await breathe();
-  return res;
-}
-
-function* steps(repo: Repo, opts: CatchUpOpts, res: CatchUpResult): Generator<void> {
   const now = Date.now();
   const windowMs = (opts.windowHours ?? 48) * 3_600_000;
   const quietMs = (opts.quietMin ?? 3) * 60_000;
@@ -72,7 +64,7 @@ function* steps(repo: Repo, opts: CatchUpOpts, res: CatchUpResult): Generator<vo
     const stamp = `${f.size}:${final}`;
     if (waiting.get(f.path) === stamp) continue;
     const before = s?.transcript_offset ?? 0;
-    // okna po 1 MB zamiast jednego na 24 MB: między nimi worker obsługuje hooki (offset w bazie to ciągłość)
+    // okna po 1 MB zamiast jednego na 24 MB (offset w bazie to ciągłość)
     let r = ingestTranscript(repo, {
       sessionId: f.sessionId,
       transcriptPath: f.path,
@@ -83,7 +75,6 @@ function* steps(repo: Repo, opts: CatchUpOpts, res: CatchUpResult): Generator<vo
     let inserted = r.inserted.length;
     while (!r.done && r.offset - before < PASS_BYTES) {
       const at = r.offset;
-      yield;
       r = ingestTranscript(repo, { sessionId: f.sessionId, transcriptPath: f.path, final, source: "live", maxBytes: STEP_BYTES });
       inserted += r.inserted.length;
       if (r.offset <= at) break;
@@ -101,7 +92,6 @@ function* steps(repo: Repo, opts: CatchUpOpts, res: CatchUpResult): Generator<vo
       buildSessionSummary(repo, f.sessionId)
     )
       res.summaries++;
-    yield;
   }
   // pliki spoza okna nadrabiania już nie wrócą: ich wpisy wypadają, więc pamięć nie rośnie
   const inWindow = new Set(recent.map((f) => f.path));
@@ -120,7 +110,6 @@ function* steps(repo: Repo, opts: CatchUpOpts, res: CatchUpResult): Generator<vo
     .all(now - windowMs, now - 30 * 60_000) as { id: string }[];
   for (const r of rows) {
     if (buildSessionSummary(repo, r.id)) res.summaries++;
-    yield;
   }
   // stare, przeczytane do końca transkrypty pluginu OpenCode (kopie rozmów poza OpenCode): capture.opencodeKeepDays
   const pruned = pruneOpencodeTranscripts(
@@ -130,4 +119,95 @@ function* steps(repo: Repo, opts: CatchUpOpts, res: CatchUpResult): Generator<vo
   );
   if (pruned) log.info("nadrabianie: usunięte stare transkrypty OpenCode", { pruned });
   if (res.inserted || res.summaries) log.info("nadrabianie", res);
+  return res;
+}
+
+/**
+ * Wątek nadrabiania: jeden na proces, startuje przy pierwszym przebiegu i żyje do końca procesu (jak wątki
+ * embeddingów). Nowy wątek na każdy przebieg z `terminate()` po nim zostawiał w Bun 1.3 na Windows ok. 23 MB na wątek,
+ * czyli przy przebiegu co 10 min ponad 1 GB po 8 h pracy. Wątek, który padnie albo się zakończy, odrzuca przebieg
+ * w toku, a następny przebieg stawia nowy.
+ */
+let thread: { w: Worker; url: string } | null = null;
+let seq = 0;
+let started = 0;
+/** Ile wątków nadrabiania postawił ten proces (test: przebiegi nie stawiają nowego wątku). */
+export const catchUpThreadsStarted = () => started;
+/**
+ * Limit jednego przebiegu: wątek, który zawiśnie (stat na zawieszonym udziale sieciowym albo pliku w chmurze), nie
+ * trzyma blokady przebiegu okresowego (nadrabianie, sen, kopia, wyłączenie po bezczynności) do restartu workera.
+ * `terminate()` w trakcie transakcji jest bezpieczne: SQLite wycofuje ją z WAL i zwalnia blokadę zapisu.
+ */
+const PASS_TIMEOUT_MS = 15 * 60_000;
+const waiting = new Map<number, { resolve: (r: CatchUpResult) => void; reject: (e: Error) => void }>();
+
+function dropThread(w: Worker, err: Error): void {
+  if (thread?.w !== w) return;
+  thread = null;
+  for (const p of waiting.values()) p.reject(err);
+  waiting.clear();
+  try {
+    w.terminate();
+  } catch {}
+}
+
+function catchUpThread(url: string): Worker {
+  if (thread?.url === url) return thread.w;
+  if (thread) dropThread(thread.w, new Error("wątek nadrabiania zastąpiony"));
+  // środowisko z chwili startu wątku: bez tej opcji Bun daje wątkowi środowisko z chwili startu procesu
+  // (HIPOKAMP_HOME, CLAUDE_CONFIG_DIR ustawione później w testach wskazałyby inne transkrypty i logi)
+  const w = new Worker(url, { env: { ...process.env } } as WorkerOptions);
+  started++;
+  w.onmessage = (e: MessageEvent<{ id: number; ok: boolean; error?: string } & CatchUpResult>) => {
+    const { id, ok, error, ...r } = e.data;
+    const p = waiting.get(id);
+    if (!p) return;
+    waiting.delete(id);
+    if (!waiting.size) (w as unknown as { unref?: () => void }).unref?.();
+    if (ok) p.resolve(r);
+    else p.reject(new Error(error));
+  };
+  w.onerror = (e) => dropThread(w, new Error(`wątek nadrabiania: ${e.message ?? e}`));
+  // wątek skończył się bez odpowiedzi: bez tego blokada przebiegu okresowego (nadrabianie, sen, kopia) wisiałaby
+  w.addEventListener("close", () => dropThread(w, new Error("wątek nadrabiania zakończył się bez wyniku")));
+  // bezczynny wątek nie trzyma procesu (worker kończy się sam po bezczynności); w trakcie przebiegu trzyma (ref)
+  (w as unknown as { unref?: () => void }).unref?.();
+  thread = { w, url };
+  return w;
+}
+
+/**
+ * Przebieg w osobnym wątku (Bun Worker, nie proces) z własnym połączeniem do bazy: pętla zdarzeń workera tylko czeka
+ * na wynik. Zapisy idą jak z każdego innego połączenia (hooki, MCP): blokada zapisu SQLite i CAS offsetu w ingest.
+ */
+export function catchUpInThread(
+  opts: CatchUpOpts = {},
+  /** ścieżka liczona tutaj, nie w wątku (środowisko wątku jest z chwili jego startu); testy podają własną bazę */
+  dbPath = paths.db(),
+  /** skrypt wątku (testy podstawiają wątek, który kończy się bez odpowiedzi) */
+  threadUrl = new URL("./catchup-thread.ts", import.meta.url).href,
+): Promise<CatchUpResult> {
+  return new Promise((resolve, reject) => {
+    const w = catchUpThread(threadUrl);
+    const id = ++seq;
+    const timer = setTimeout(
+      () => dropThread(w, new Error(`wątek nadrabiania: limit czasu ${PASS_TIMEOUT_MS / 60_000} min`)),
+      PASS_TIMEOUT_MS,
+    );
+    // zegar nie trzyma procesu: w trakcie przebiegu trzyma go wątek (ref), a po nim zegar i tak jest zdjęty
+    timer.unref?.();
+    const done = () => clearTimeout(timer);
+    waiting.set(id, {
+      resolve: (r) => {
+        done();
+        resolve(r);
+      },
+      reject: (e) => {
+        done();
+        reject(e);
+      },
+    });
+    (w as unknown as { ref?: () => void }).ref?.();
+    w.postMessage({ id, dbPath, opts });
+  });
 }

@@ -20,6 +20,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { freePort } from "./fixtures/port.ts";
 
 const CHILD = "HIPOKAMP_HARNESS_CHILD";
 const ROOT = join(import.meta.dir, "..");
@@ -43,7 +44,7 @@ if (!process.env[CHILD]) {
       CODEX_HOME: join(home, ".codex"),
       CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),
       HIPOKAMP_NO_WORKER: "1",
-      HIPOKAMP_PORT: "47987",
+      HIPOKAMP_PORT: String(freePort()),
       [CHILD]: "1",
     };
     // Windows: klucze środowiska bez rozróżniania wielkości liter; dwa warianty tego samego klucza to loteria

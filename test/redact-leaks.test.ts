@@ -700,7 +700,9 @@ describe("redakcja: korpus regresji wycieków", () => {
       return min;
     };
     const base = best(one('export const STORAGE_KEY = "hipokamp.viewer.theme"; const x = foo(bar, baz);\n'));
-    const limit = Math.max(150, 5 * base);
+    // kształty liniowe kosztują do ok. 9× punkt odniesienia (2026-12-02: token="token="… 212 ms przy 23 ms, czas ×2 przy
+    // wejściu ×2), więc dawny próg 150 ms albo 5× padał; kwadratowe cofanie przy 1 MB to minuty
+    const limit = Math.max(300, 10 * base);
     const B = "\\";
     for (const [label, s] of [
       ["password=x&&&…", `password=x${one("&")}`],

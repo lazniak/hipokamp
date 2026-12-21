@@ -162,9 +162,12 @@ async function child(what: string): Promise<void> {
     // w wątku: wątek główny tylko czeka na wynik, więc odcinka synchronicznego nie ma
     if (bk.backupDbInThread) resumed = performance.now();
   } else if (mods.nadrabianie) {
-    // nowy kod: wersja pocięta na okna (tak jak woła ją worker); stary: jeden przebieg na wątku głównym
-    const { catchUp, catchUpSliced } = mods.nadrabianie;
-    info = catchUpSliced ? await catchUpSliced(repo) : catchUp(repo);
+    // nowy kod: osobny wątek (tak jak woła go worker); starszy: okna z oddechem; najstarszy: jeden przebieg
+    const { catchUp, catchUpInThread, catchUpSliced } = mods.nadrabianie;
+    if (catchUpInThread) {
+      info = await catchUpInThread({}, repo.db.filename);
+      resumed = performance.now();
+    } else info = catchUpSliced ? await catchUpSliced(repo) : catchUp(repo);
   } else if (what === "fts") {
     repo.db.run("DELETE FROM meta WHERE k = 'fts_version'");
     info = await repo.reindexFts();

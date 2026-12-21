@@ -1,10 +1,11 @@
 // Wątek embeddingów workera (Bun Worker, nie proces). onnxruntime-node liczy synchronicznie na wątku JS: run()
-// i ładowanie modelu blokują go na sekundy (partia 16 długich notatek na CPU: ok. 4,5 s). Dlatego modele żyją tutaj,
-// a pętla zdarzeń workera tylko wysyła teksty i odbiera wektory.
-// Worker trzyma dwa takie wątki (embed-client.ts): zapytania i wektory nowych notatek w jednym, zaległość masową
-// (model masowy, na GPU partie po 64) w drugim, więc zapytanie nigdy nie czeka na kawałek masowy.
+// i ładowanie modelu blokują go na sekundy (partia 16 długich notatek bge-m3 q8 na CPU: kilkanaście sekund). Dlatego
+// modele żyją tutaj, a pętla zdarzeń workera tylko wysyła teksty i odbiera wektory.
+// Worker trzyma trzy takie wątki (embed-client.ts): zapytania, wektory nowych notatek i zaległość masową (model masowy,
+// na GPU partie po 64), więc zapytanie nie czeka ani na kawałek notatki, ani na kawałek masowy.
 // W wątku kolejka z priorytetem (zapytania przed wektorami notatek), duże zlecenia idą kawałkami, a między kawałkami
-// wątek odbiera nowe wiadomości. Puls co kilka sekund mówi workerowi, że wątek nie wisi.
+// wątek odbiera nowe wiadomości. Puls co kilka sekund mówi workerowi, że wątek nie wisi. Odpowiedź `done` niesie
+// czasy zlecenia (czekanie w kolejce, ładowanie modelu, liczenie, tokeny zapytania).
 import { DATA_DIR, loadConfig } from "../config.ts";
 import { initLog, log } from "../log.ts";
 import { chunkSize } from "./embed-chunks.ts";
@@ -14,7 +15,8 @@ declare const self: Worker;
 
 export type EmbedMode = "query" | "bulk";
 export type ThreadIn =
-  | { op: "init"; beatMs: number }
+  /** `threads`: wątki ONNX modelu zapytań w tym wątku (0: domyślne onnxruntime) */
+  | { op: "init"; beatMs: number; threads?: number }
   | { op: "embed"; id: number; texts: string[]; kind: "query" | "passage"; mode: EmbedMode; prio: number }
   | { op: "warm" }
   | { op: "release" }
@@ -27,8 +29,21 @@ export interface ThreadState {
   bulkLoaded: boolean;
   bulkDevice: string | null;
 }
+/** Czasy zlecenia w wątku (diagnostyka spóźnionych zapytań, /api/health). */
+export interface JobInfo {
+  /** od odebrania do początku pierwszego kawałka: czekanie za innymi zleceniami */
+  waitMs: number;
+  /** ładowanie modelu przed pierwszym kawałkiem (zimny model) */
+  loadMs: number;
+  /** liczenie wszystkich kawałków */
+  runMs: number;
+  /** tokeny zapytania po przycięciu (0: wektory notatek) */
+  tokens: number;
+  /** model nie był załadowany, gdy zlecenie doszło do kolejki */
+  cold: boolean;
+}
 export type ThreadOut =
-  | { op: "done"; id: number; vecs: Float32Array[] }
+  | { op: "done"; id: number; vecs: Float32Array[]; info: JobInfo }
   | { op: "error"; id: number; error: string }
   | { op: "beat" }
   | ThreadState;
@@ -36,6 +51,8 @@ export type ThreadOut =
 interface Model {
   readonly loaded: boolean;
   device: string;
+  intraOpThreads: number;
+  lastTokens: number;
   onState: (() => void) | null;
   embed(texts: string[], kind: "query" | "passage"): Promise<Float32Array[]>;
   ready(): Promise<void>;
@@ -50,6 +67,8 @@ interface Model {
 class FakeModel implements Model {
   loaded = false;
   device = "fake";
+  intraOpThreads = 0;
+  lastTokens = 0;
   onState: (() => void) | null = null;
   constructor(
     private dims: number,
@@ -109,6 +128,8 @@ interface Job {
   order: number[];
   next: number;
   out: Float32Array[];
+  recvAt: number;
+  info: JobInfo;
 }
 const queue: Job[] = [];
 let seq = 0;
@@ -157,12 +178,20 @@ async function pump(): Promise<void> {
       try {
         // najpierw model (urządzenie znane po ewentualnym przejściu z GPU na CPU), potem kawałek właściwej wielkości;
         // dawniej zimny model liczył najpierw jeden tekst, co na DirectML dawało dodatkowy kształt (1, L)
-        if (!m.loaded) await m.ready();
+        const now = performance.now();
+        if (job.next === 0) job.info.waitMs = now - job.recvAt;
+        if (!m.loaded) {
+          await m.ready();
+          job.info.loadMs += performance.now() - now;
+        }
+        const t0 = performance.now();
         const idx = job.order.slice(job.next, job.next + chunkSize(job, m.device, cfg.bulkBatch));
         const vecs = await m.embed(
           idx.map((i) => job.texts[i]),
           job.kind,
         );
+        job.info.runMs += performance.now() - t0;
+        job.info.tokens += m.lastTokens;
         idx.forEach((i, k) => {
           job.out[i] = vecs[k];
         });
@@ -170,7 +199,7 @@ async function pump(): Promise<void> {
         if (job.next >= job.texts.length) {
           drop(job);
           // bez listy transferu: wektor z pamięci podręcznej zapytań nie może zostać odłączony
-          self.postMessage({ op: "done", id: job.id, vecs: job.out } satisfies ThreadOut);
+          self.postMessage({ op: "done", id: job.id, vecs: job.out, info: job.info } satisfies ThreadOut);
         }
       } catch (e) {
         drop(job);
@@ -204,10 +233,20 @@ self.onmessage = (e: MessageEvent<ThreadIn>) => {
     // puls także przy pobieraniu modelu (wątek wolny); ustaje tylko, gdy wątek stoi w synchronicznym liczeniu
     if (beat) clearInterval(beat);
     beat = setInterval(() => self.postMessage({ op: "beat" } satisfies ThreadOut), Math.max(50, m.beatMs));
+    // przed pierwszym ładowaniem: liczba wątków ONNX wchodzi do opcji sesji
+    if (m.threads) query.intraOpThreads = m.threads;
   } else if (m.op === "embed") {
     const order = m.texts.map((_, i) => i);
     if (m.mode === "bulk") order.sort((a, b) => m.texts[a].length - m.texts[b].length);
-    queue.push({ ...m, seq: ++seq, order, next: 0, out: new Array(m.texts.length) });
+    queue.push({
+      ...m,
+      seq: ++seq,
+      order,
+      next: 0,
+      out: new Array(m.texts.length),
+      recvAt: performance.now(),
+      info: { waitMs: 0, loadMs: 0, runMs: 0, tokens: 0, cold: !(m.mode === "bulk" ? bulk?.loaded : query.loaded) },
+    });
     void pump();
   } else if (m.op === "warm") {
     query.warm();

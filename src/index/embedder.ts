@@ -23,6 +23,10 @@ export class Embedder {
   private queryCache = new Map<string, Float32Array>();
   device: string;
   dtype: string;
+  /** Wątki ONNX w sesji (intraOpNumThreads); 0: domyślne onnxruntime (rdzenie fizyczne). Ustawiane przed ładowaniem. */
+  intraOpThreads = 0;
+  /** Tokeny ostatniego zapytania po przycięciu (diagnostyka wątku embeddingów); 0 dla wektorów notatek. */
+  lastTokens = 0;
 
   constructor(
     readonly cfg: EmbedConfig,
@@ -106,6 +110,10 @@ export class Embedder {
     return out;
   }
 
+  private sessionOptions(): { session_options?: { intraOpNumThreads: number } } {
+    return this.intraOpThreads > 0 ? { session_options: { intraOpNumThreads: this.intraOpThreads } } : {};
+  }
+
   private async load(): Promise<any> {
     if (this.ext) return this.ext;
     if (this.loading) return this.loading;
@@ -118,13 +126,18 @@ export class Embedder {
         this.ext = await tf.pipeline("feature-extraction", this.cfg.model, {
           dtype: this.dtype as any,
           device: this.device as any,
+          ...this.sessionOptions(),
         });
       } catch (e) {
         if (this.device !== "cpu") {
           log.warn(`embedder: ${this.device}/${this.dtype} niedostępne, przechodzę na cpu/q8`, e);
           this.device = "cpu";
           this.dtype = "q8";
-          this.ext = await tf.pipeline("feature-extraction", this.cfg.model, { dtype: "q8" as any, device: "cpu" as any });
+          this.ext = await tf.pipeline("feature-extraction", this.cfg.model, {
+            dtype: "q8" as any,
+            device: "cpu" as any,
+            ...this.sessionOptions(),
+          });
         } else throw e;
       }
       log.info("embedder załadowany", {
@@ -203,6 +216,18 @@ export class Embedder {
     return this.embedRaw(texts, kind);
   }
 
+  /** Przycina zapytanie do `cfg.queryMaxTokens` tokenów (clipTokens) i zapisuje liczbę tokenów do diagnostyki. */
+  private clipQuery(tok: any, text: string): string {
+    const max = this.cfg.queryMaxTokens ?? 0;
+    const ids: number[] = Array.from(
+      tok(text, { add_special_tokens: false }).input_ids.data as ArrayLike<number | bigint>,
+      Number,
+    );
+    const r = clipTokens(ids, max, (part) => tok.decode(part, { skip_special_tokens: true }));
+    this.lastTokens += r.tokens;
+    return r.text ?? text;
+  }
+
   private async embedRaw(texts: string[], kind: "query" | "passage"): Promise<Float32Array[]> {
     if (!texts.length) return [];
     const prefix = kind === "query" ? this.cfg.queryPrefix : this.cfg.passagePrefix;
@@ -214,8 +239,10 @@ export class Embedder {
     }
     const ext = await this.load();
     this.lastUse = Date.now();
+    this.lastTokens = 0;
+    const input = kind === "query" ? texts.map((t) => this.clipQuery(ext.tokenizer, t)) : texts;
     const out = await ext(
-      texts.map((t) => prefix + t),
+      input.map((t) => prefix + t),
       { pooling: this.cfg.pooling, normalize: true },
     );
     const dims = out.dims[out.dims.length - 1];
@@ -224,6 +251,24 @@ export class Embedder {
     this.lastUse = Date.now();
     return res;
   }
+}
+
+/**
+ * Zapytanie dłuższe niż `max` tokenów: głowa (3/4) i ogon (1/4), bez środka. Koszt modelu rośnie z długością
+ * (bge-m3 q8 na CPU: do 64 tokenów ok. 80 ms, ponad 320 ok. 770 ms), a w prompcie liczy się zwykle początek (o co
+ * chodzi) i koniec (właściwe pytanie po wklejonym materiale). `ids`: identyfikatory bez tokenów specjalnych.
+ * `text` null: zapytanie mieści się w limicie i idzie bez zmian.
+ */
+export function clipTokens(
+  ids: number[],
+  max: number,
+  decode: (ids: number[]) => string,
+): { text: string | null; tokens: number } {
+  if (max <= 0 || ids.length <= max) return { text: null, tokens: ids.length };
+  const head = Math.ceil(max * 0.75);
+  const tail = max - head;
+  const text = tail > 0 ? `${decode(ids.slice(0, head))}\n${decode(ids.slice(ids.length - tail))}` : decode(ids.slice(0, head));
+  return { text, tokens: max };
 }
 
 /**

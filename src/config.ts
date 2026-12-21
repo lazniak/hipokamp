@@ -18,8 +18,12 @@ export interface EmbedConfig {
   bulkDevice: string;
   bulkDtype: string;
   bulkBatch: number;
-  /** Po ilu minutach bezczynności zwolnić model z RAM. */
+  /** Po ilu minutach bezczynności zwolnić model z RAM (model zapytań: bez hooków i zapytań tyle minut). */
   idleUnloadMin: number;
+  /** Zapytanie dłuższe niż tyle tokenów idzie do modelu jako głowa i ogon (0: bez przycinania). */
+  queryMaxTokens: number;
+  /** Wątki ONNX modelu wektorów nowych notatek (osobny wątek, liczy równolegle z zapytaniami; 0: domyślne). */
+  passageThreads: number;
 }
 
 export interface ContextConfig {
@@ -211,6 +215,8 @@ export const DEFAULTS: Config = {
     bulkDtype: process.platform === "win32" ? "fp16" : "q8",
     bulkBatch: 64,
     idleUnloadMin: 20,
+    queryMaxTokens: 256,
+    passageThreads: 4,
   },
   context: {
     enabled: true,

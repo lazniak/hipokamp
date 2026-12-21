@@ -18,6 +18,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { freePort } from "./fixtures/port.ts";
 
 const CHILD = "HIPOKAMP_SYNC_CHILD";
 const ROOT = join(import.meta.dir, "..");
@@ -37,7 +38,7 @@ if (!process.env[CHILD]) {
           CODEX_HOME: join(home, "codex"),
           CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),
           HIPOKAMP_NO_WORKER: "1",
-          HIPOKAMP_PORT: "47981",
+          HIPOKAMP_PORT: String(freePort()),
           [CHILD]: "1",
         },
       });
@@ -2181,7 +2182,12 @@ if (!process.env[CHILD]) {
       const run = async (who: "x" | "y", args: string[], extra: Record<string, string> = {}) => {
         const p = Bun.spawn([process.execPath, join(ROOT, "src", "cli.ts"), ...args], {
           cwd: ROOT,
-          env: { ...(process.env as Record<string, string>), HIPOKAMP_HOME: homes[who], HIPOKAMP_PORT: "47982", ...extra },
+          env: {
+            ...(process.env as Record<string, string>),
+            HIPOKAMP_HOME: homes[who],
+            HIPOKAMP_PORT: String(freePort()),
+            ...extra,
+          },
           stdout: "pipe",
           stderr: "pipe",
         });

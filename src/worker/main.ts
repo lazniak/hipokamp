@@ -124,7 +124,7 @@ if (repo.ftsOutdated()) {
 void embedLoop.start();
 // model do zapytań ładujemy od razu w tle — pierwszy prompt nie czeka na rozruch ONNX
 if (cfg.context.promptRecall && cfg.embed.enabled)
-  void track("model: rozgrzewka", () => embedder.embed(["rozgrzewka"], "query"), { thread: true }).catch((e) =>
+  void track("model: rozgrzewka", () => embedder.embed(["rozgrzewka"], "query", { sample: false }), { thread: true }).catch((e) =>
     log.warn("rozgrzewka modelu nieudana", String(e)),
   );
 
@@ -138,7 +138,8 @@ function maybeSync(): void {
     .maybe((run) => track("sync", run, { sliced: true }))
     ?.then((r) => {
       if (!r) return;
-      if (r.pull.observations) embedLoop.notify(); // nowe notatki z innych komputerów: wektory liczy ta maszyna
+      // nowe notatki z innych komputerów: wektory liczy ta maszyna; ich numery są poza oknem własnych, stąd pełny przegląd
+      if (r.pull.observations) embedLoop.notify({ full: true });
       if (r.push.ops || r.pull.entries || r.push.skipped || r.pull.unreadable || r.pull.rejected)
         log.info("sync", {
           wysłane: r.push.ops,
@@ -174,9 +175,10 @@ const tick = setInterval(async () => {
     // co 10 min dociągamy to, czego ucięte hooki nie zapisały (transkrypt = trwała kolejka)
     if (Date.now() - lastCatchUp > 10 * 60_000) {
       lastCatchUp = Date.now();
-      const { catchUpSliced } = await import("./catchup.ts");
+      const { catchUpInThread } = await import("./catchup.ts");
       refreshConfig(); // zmiana privateTools czy excludeProjects obowiązuje też nadrabianie, bez restartu workera
-      await track("nadrabianie", () => catchUpSliced(repo), { sliced: true });
+      // w osobnym, stałym wątku (catchup-thread.ts; konfigurację odświeża sam): pętla workera tylko czeka
+      await track("nadrabianie", () => catchUpInThread(), { thread: true });
       // pamięć automatyczna Claude Code: osobny krok z przerwami (slicer), po nadrabianiu transkryptów; bez `cfg`
       // z chwili startu: loadConfig() oddaje konfigurację odświeżoną wyżej (refreshConfig), więc
       // capture.autoMemory = false działa bez restartu workera

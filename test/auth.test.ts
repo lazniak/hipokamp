@@ -31,15 +31,10 @@ import {
   type WhoamiRun,
   whoamiPlan,
 } from "../src/worker/keyacl.ts";
+import { freePort } from "./fixtures/port.ts";
 
 const CHILD = "HIPOKAMP_AUTH_CHILD";
 const ROOT = join(import.meta.dir, "..");
-const freePort = () => {
-  const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const p = s.port;
-  s.stop(true);
-  return p;
-};
 
 if (!process.env[CHILD]) {
   describe("protokół i klucz (bez katalogu danych)", () => {

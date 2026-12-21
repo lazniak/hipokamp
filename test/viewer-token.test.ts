@@ -41,12 +41,13 @@ import {
   writeLauncher,
 } from "../src/worker/viewer-open.ts";
 import { authed, authedPost, fakeWorker, keyFileOf, keyOf } from "./fixtures/auth.ts";
+import { freePort } from "./fixtures/port.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const home = mkdtempSync(join(tmpdir(), "hipokamp-test-"));
 const claude = join(home, "claude");
 mkdirSync(join(claude, "projects"), { recursive: true });
-const PORT = 47997;
+const PORT = freePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 const ORIGIN = BASE;
 const env: Record<string, string> = {
@@ -453,7 +454,7 @@ describe("worker: obejścia i krawędzie (przegląd PR #22)", () => {
   });
 
   test("hipokamp open wobec workera bez T-34: podpowiedź hipokamp restart, bez biletu", async () => {
-    const OLD_PORT = 47984;
+    const OLD_PORT = freePort();
     const fake = fakeWorker(
       home,
       (req) =>

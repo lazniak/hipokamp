@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { Harness } from "../capture/harnesses.ts";
 import { claudeDir, loadConfig, paths } from "../config.ts";
 import { hooksModeFor, pluginHooks } from "../hooks/modes.ts";
+import { winPowerShellEnv } from "../util/winps.ts";
 import { ensureKey } from "../worker/auth.ts";
 import { keyPath } from "../worker/client.ts";
 import { DEFAULT_BUDGET_MS, hardenKeyOnce } from "../worker/keyacl.ts";
@@ -35,7 +36,7 @@ export function sh(
   args: string[],
   dry: boolean,
   log: Log,
-  o: { cwd?: string; timeout?: number } = {},
+  o: { cwd?: string; timeout?: number; env?: Record<string, string> } = {},
 ): { ok: boolean; out: string } {
   log(`$ ${args.join(" ")}`);
   if (dry) return { ok: true, out: "" };
@@ -55,6 +56,7 @@ export function sh(
     windowsHide: true,
     windowsVerbatimArguments: cmd !== exe,
     timeout: o.timeout ?? 120_000,
+    ...(o.env ? { env: o.env } : {}),
   });
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim();
   if (out) log(out.split("\n").slice(-6).join("\n"));
@@ -101,7 +103,7 @@ export function backup(log: Log): string {
   return dir;
 }
 
-function readState(): any {
+export function readState(): any {
   try {
     return JSON.parse(readFileSync(STATE(), "utf8"));
   } catch {
@@ -343,6 +345,7 @@ function taskState(name: string): string | null {
     ],
     false,
     () => {},
+    { env: winPowerShellEnv() },
   );
   return r.ok && r.out.trim() ? r.out.trim() : null;
 }

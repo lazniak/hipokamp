@@ -34,6 +34,7 @@ import {
   opencodeTranscripts,
 } from "../capture/harnesses.ts";
 import { configPath, DATA_DIR, loadConfig, paths } from "../config.ts";
+import { isHipokampHookCmd } from "./hookcmd.ts";
 import { appendAt, getAt, insertAt, readJsonc, removeAt, removeFromArray, setAt } from "./jsonedit.ts";
 
 type Log = (m: string) => void;
@@ -63,7 +64,7 @@ const CURSOR_HOOKS: { event: string; arg: string; timeout: number; matcher?: str
   { event: "sessionEnd", arg: "session-end", timeout: 10 },
 ];
 
-const isOursCmd = (c: unknown) => typeof c === "string" && /hipokamp/i.test(c) && /hook\.ts/.test(c);
+const isOursCmd = isHipokampHookCmd;
 const oursIn = (v: any) => Array.isArray(v?.hooks) && v.hooks.some((h: any) => isOursCmd(h?.command));
 /**
  * Wpis Cursora ({command}) hipokampa albo grupa Gemini CLI ({matcher, hooks: [...]}) z samymi hookami hipokampa.

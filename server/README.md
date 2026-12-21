@@ -4,7 +4,7 @@ Hub to `src/sync/server.ts` (+ `src/sync/protocol.ts`): jeden proces Buna z SQLi
 
 | plik | gdzie na serwerze | co |
 |---|---|---|
-| `Dockerfile` (+ `Dockerfile.dockerignore`) | `/opt/hipokamp-sync/app/server/` | obraz `oven/bun:1.3-alpine` z dwoma plikami huba, użytkownik `bun`, healthcheck |
+| `Dockerfile` (+ `Dockerfile.dockerignore`) | `/opt/hipokamp-sync/app/server/` | obraz `oven/bun:1.4-alpine` z dwoma plikami huba, użytkownik `bun`, healthcheck |
 | `docker-compose.yml` | `/opt/hipokamp-sync/docker-compose.yml` | kontener `hipokamp-sync`, dane w `./data`, port tylko `127.0.0.1:47790`, system plików tylko do odczytu, bez uprawnień |
 | `hub.env.example` | `/opt/hipokamp-sync/.env` (chmod 600) | skrót sekretu bootstrapu i opcjonalne limity |
 | `nginx-hub.example.com.conf` | `/etc/nginx/sites-available/` | proxy HTTPS (certbot) do `127.0.0.1:47790`, `X-Real-IP`, `limit_req` na każdą ścieżkę (ostrzej na prośby o dołączenie, health i bootstrap) |

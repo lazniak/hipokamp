@@ -12,6 +12,13 @@ import { estimateTokens, foldFts, sha1, truncate } from "../util/text.ts";
 export const FTS_VERSION = "2";
 const FTS_TABLES = ["observations_fts", "prompts_fts", "summaries_fts"];
 
+/**
+ * Numery notatek (aktywnych i z archiwum) bez wektora. Obie strony z małych indeksów pokrywających (ix_obs_status,
+ * ix_vec_created z migracji 9), bez odczytu wierszy z wektorami; planer sam wybiera tabelę, stąd INDEXED BY.
+ */
+const MISSING_VECTOR_IDS =
+  "SELECT id FROM observations WHERE status IN ('active','archived') EXCEPT SELECT obs_id FROM obs_vectors INDEXED BY ix_vec_created";
+
 /** Ten sam tekst promptu w sesji w takim odstępie czasu to ten sam prompt (jak PAIR_TOLERANCE_MS w capture/match.ts). */
 const SAME_PROMPT_MS = 10 * 60_000;
 
@@ -1274,14 +1281,20 @@ export class Repo {
 
   /** Zastępuje podsumowanie sesji (live: przy każdym SessionEnd budujemy od nowa; sync: numer z komputera źródłowego). */
   replaceSessionSummary(sessionId: string, s: Omit<Summary, "id"> & { id?: number }): number {
-    const old = this.db.query("SELECT id FROM summaries WHERE session_id = ? AND source = ?").all(sessionId, s.source) as {
-      id: number;
-    }[];
-    for (const o of old) {
-      this.db.run("DELETE FROM summaries WHERE id = ?", [o.id]);
-      this.db.run("DELETE FROM summaries_fts WHERE rowid = ?", [o.id]);
-    }
-    return this.insertSummary(s);
+    // pod jedną blokadą zapisu: SessionEnd w wątku głównym workera i nadrabianie w swoim wątku budują podsumowanie
+    // tej samej sesji naraz, a bez niej oba nie widziały starego wiersza i zostawały dwa
+    return this.db
+      .transaction(() => {
+        const old = this.db.query("SELECT id FROM summaries WHERE session_id = ? AND source = ?").all(sessionId, s.source) as {
+          id: number;
+        }[];
+        for (const o of old) {
+          this.db.run("DELETE FROM summaries WHERE id = ?", [o.id]);
+          this.db.run("DELETE FROM summaries_fts WHERE rowid = ?", [o.id]);
+        }
+        return this.insertSummary(s);
+      })
+      .immediate();
   }
 
   /** Najnowsze podsumowania, jedno na sesję (sesja z kompakcjami ma ich kilka: bierzemy najświeższe). */
@@ -1500,8 +1513,18 @@ export class Repo {
     return n;
   }
 
-  /** Obserwacje bez wektora (kolejka embeddingów bez osobnej tabeli zadań). */
-  missingVectors(limit: number): {
+  /**
+   * Obserwacje bez wektora (kolejka embeddingów bez osobnej tabeli zadań), od najnowszych.
+   * `recent`: tylko wśród tylu ostatnich numerów własnego licznika (sqlite_sequence, zakres klucza głównego, kilka ms):
+   * tak co minutę sprawdza pętla workera. Licznik, a nie najwyższe numery w tabeli: notatki z innych komputerów
+   * (synchronizacja) mają numery z wyższych przestrzeni i wypchnęłyby nowe tury tej maszyny z okna.
+   * `ids`: tylko spośród tych numerów (partie z listy pełnego przeglądu, `missingVectorIds`).
+   * Bez obu pełny przegląd przez anty-złączenie na indeksie ix_vec_created (zob. migracja 9).
+   */
+  missingVectors(
+    limit: number,
+    opts: { recent?: number; ids?: number[] } = {},
+  ): {
     id: number;
     project: string;
     title: string;
@@ -1510,14 +1533,39 @@ export class Repo {
     facts: string;
     concepts: string;
   }[] {
+    const cols = "o.id, o.project, o.title, o.subtitle, o.narrative, o.facts, o.concepts";
+    const missing = "o.status IN ('active','archived') AND NOT EXISTS (SELECT 1 FROM obs_vectors v WHERE v.obs_id = o.id)";
+    if (opts.ids) {
+      if (!opts.ids.length) return [];
+      return this.db
+        .query(
+          `SELECT ${cols} FROM observations o WHERE o.id IN (${opts.ids.map(() => "?").join(",")}) AND ${missing}
+           ORDER BY o.id DESC LIMIT ?`,
+        )
+        .all(...opts.ids, limit) as any[];
+    }
+    if (opts.recent) {
+      const top = this.maxObservationId();
+      return this.db
+        .query(`SELECT ${cols} FROM observations o WHERE o.id > ? AND o.id <= ? AND ${missing} ORDER BY o.id DESC LIMIT ?`)
+        .all(top - opts.recent, top, limit) as any[];
+    }
     return this.db
-      .query(
-        // po kluczu głównym od najnowszych: bez sortowania całej tabeli (0,7 s przy 110 tys. wierszy)
-        `SELECT o.id, o.project, o.title, o.subtitle, o.narrative, o.facts, o.concepts FROM observations o
-         WHERE o.status IN ('active','archived') AND NOT EXISTS (SELECT 1 FROM obs_vectors v WHERE v.obs_id = o.id)
-         ORDER BY o.id DESC LIMIT ?`,
-      )
+      .query(`SELECT ${cols} FROM observations o WHERE o.id IN (${this.missingVectorIdsSql()}) ORDER BY o.id DESC LIMIT ?`)
       .all(limit) as any[];
+  }
+
+  /** Wszystkie numery notatek bez wektora, od najnowszych (jedno anty-złączenie na pełny przegląd pętli wektorów). */
+  missingVectorIds(): number[] {
+    return (this.db.query(`${this.missingVectorIdsSql()} ORDER BY 1 DESC`).values() as number[][]).map((r) => r[0]);
+  }
+
+  private vecIndex: boolean | null = null;
+
+  /** MISSING_VECTOR_IDS, a bez indeksu ix_vec_created (baza bez migracji 9) to samo bez wskazówki: wolniej, ale działa. */
+  private missingVectorIdsSql(): string {
+    this.vecIndex ??= !!this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'ix_vec_created'").get();
+    return this.vecIndex ? MISSING_VECTOR_IDS : MISSING_VECTOR_IDS.replace(" INDEXED BY ix_vec_created", "");
   }
 
   /** Bieżące pola, z których liczony jest wektor (sprawdzenie przed zapisem: notatka mogła się zmienić albo zniknąć). */
@@ -1547,15 +1595,7 @@ export class Repo {
   }
 
   countMissingVectors(): number {
-    return (
-      this.db
-        .query(
-          "SELECT COUNT(*) c FROM observations o LEFT JOIN obs_vectors v ON v.obs_id = o.id WHERE v.obs_id IS NULL AND o.status IN ('active','archived')",
-        )
-        .get() as {
-        c: number;
-      }
-    ).c;
+    return (this.db.query(`SELECT COUNT(*) c FROM (${this.missingVectorIdsSql()})`).get() as { c: number }).c;
   }
 
   getVectorsQ8(ids: number[]): Map<number, Int8Array> {

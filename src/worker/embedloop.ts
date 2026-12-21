@@ -12,10 +12,24 @@ import { track } from "./lag.ts";
 const BACKLOG = 1500;
 /** Zapis wektorów w transakcjach po tyle wierszy, z oddechem między nimi (partia masowa ma ich 512). */
 const WRITE_CHUNK = 64;
+/** Co minutę pętla szuka braków tylko wśród tylu ostatnich własnych numerów (nowe tury, `notify()` po zapisie). */
+const RECENT_WINDOW = 2000;
+/** Pełny przegląd (stare notatki po redigest, import, przywrócenie z archiwum) najwyżej tak często. */
+const FULL_SCAN_MS = 10 * 60_000;
+/** Partia zwykłego wątku embeddingów. */
+const BATCH = 16;
 
-/** Liczy wektory dla partii notatek bez wektora. Zwraca liczbę przetworzonych (także pominiętych przy zapisie). */
-export async function embedBatch(repo: Repo, embedder: TextEmbedder, batch: number): Promise<number> {
-  const rows = track("wektory: kolejka", () => repo.missingVectors(batch));
+/**
+ * Liczy wektory dla partii notatek bez wektora. Zwraca liczbę przetworzonych (także pominiętych przy zapisie).
+ * `scope` jak w Repo.missingVectors: `recent` (okno ostatnich własnych numerów) albo `ids` (partia z listy przeglądu).
+ */
+export async function embedBatch(
+  repo: Repo,
+  embedder: TextEmbedder,
+  batch: number,
+  scope: { recent?: number; ids?: number[] } = {},
+): Promise<number> {
+  const rows = track("wektory: kolejka", () => repo.missingVectors(batch, scope));
   if (!rows.length) return 0;
   const texts = rows.map(passageText);
   // liczenie w wątku embeddingów: pętla workera w tym czasie obsługuje hooki
@@ -47,6 +61,8 @@ export async function embedBatch(repo: Repo, embedder: TextEmbedder, batch: numb
 export class EmbedLoop {
   private running = false;
   private wake: (() => void) | null = null;
+  /** Pełny przegląd przy następnym obrocie pętli (np. notatki z synchronizacji spoza okna własnych numerów). */
+  private fullWanted = true;
   processed = 0;
 
   constructor(
@@ -54,14 +70,19 @@ export class EmbedLoop {
     private embedder: ThreadEmbedder,
   ) {}
 
-  notify(): void {
+  /** Budzi pętlę. `full`: notatki bez wektora mogą być poza oknem ostatnich własnych numerów (sync, import). */
+  notify(opts: { full?: boolean } = {}): void {
+    if (opts.full) this.fullWanted = true;
     this.wake?.();
   }
 
   async start(): Promise<void> {
     if (this.running || !loadConfig().embed.enabled) return;
     this.running = true;
-    let backlogChecked = false;
+    // pełny przegląd na starcie, potem najwyżej co FULL_SCAN_MS albo na żądanie; między nimi okno ostatnich numerów.
+    // Przegląd liczy listę braków raz (jedno anty-złączenie), a partie idą z listy po numerach.
+    let fullAt = 0;
+    let queue: number[] = [];
     while (this.running) {
       try {
         // CLI liczy masowo na GPU — wtedy nie dublujemy pracy
@@ -69,17 +90,27 @@ export class EmbedLoop {
           await this.sleep(15_000);
           continue;
         }
-        if (!backlogChecked) {
-          backlogChecked = true;
-          const missing = track("wektory: licznik braków", () => this.repo.countMissingVectors());
+        if (this.fullWanted || Date.now() - fullAt >= FULL_SCAN_MS) {
+          this.fullWanted = false;
+          fullAt = Date.now();
+          queue = track("wektory: lista braków", () => this.repo.missingVectorIds());
           // wątek masowy wyłączony po zawieszeniach: zaległość idzie zwykłym wątkiem (wolniej, ale bez GPU)
-          if (missing >= BACKLOG && !this.embedder.bulkDisabled) await this.drainBacklog(missing);
+          if (queue.length >= BACKLOG && !this.embedder.bulkDisabled) {
+            await this.drainBacklog(queue.length);
+            queue = [];
+          }
         }
-        const n = await embedBatch(this.repo, this.embedder, 16);
-        this.processed += n;
-        if (n > 0) {
-          await Bun.sleep(30); // oddech dla CPU
-          continue;
+        const ids = queue.splice(0, BATCH);
+        try {
+          const n = await embedBatch(this.repo, this.embedder, BATCH, ids.length ? { ids } : { recent: RECENT_WINDOW });
+          this.processed += n;
+          if (n > 0 || queue.length) {
+            await Bun.sleep(30); // oddech dla CPU
+            continue;
+          }
+        } catch (e) {
+          queue.unshift(...ids); // partia wraca na początek kolejki, nie czeka na następny przegląd
+          throw e;
         }
       } catch (e) {
         log.error("embed loop", e);
@@ -87,7 +118,6 @@ export class EmbedLoop {
         continue;
       }
       await this.sleep(60_000);
-      backlogChecked = false;
     }
   }
 

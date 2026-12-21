@@ -11,6 +11,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { freePort } from "./fixtures/port.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const home = mkdtempSync(join(tmpdir(), "hipokamp-test-"));
@@ -49,7 +50,7 @@ const env: Record<string, string> = {
   ...(process.env as Record<string, string>),
   HIPOKAMP_HOME: home,
   HIPOKAMP_NO_WORKER: "1",
-  HIPOKAMP_PORT: "47994",
+  HIPOKAMP_PORT: String(freePort()),
   CLAUDE_CONFIG_DIR: claude,
   CODEX_HOME: join(home, "codex"),
   CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),

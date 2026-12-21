@@ -38,6 +38,9 @@ function openOnce(path: string, opts: OpenOptions): Database {
     if (opts.readonly) db.run("PRAGMA query_only = 1");
     if (!opts.readonly) {
       db.run("PRAGMA journal_mode = WAL");
+      // bez limitu plik WAL zostaje po największej partii zapisu na zawsze (setki MB przy kilkuset żywych ramkach),
+      // a odzysk po restarcie workera (SQLITE_BUSY_RECOVERY) czyta go w całości
+      db.run("PRAGMA journal_size_limit = 67108864");
       db.run("PRAGMA synchronous = NORMAL");
       db.run("PRAGMA foreign_keys = OFF");
       db.run("PRAGMA temp_store = MEMORY");

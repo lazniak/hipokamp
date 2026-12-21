@@ -96,6 +96,9 @@ export const CLIENT_ONLY = (p: string) =>
   p === "/api/remember" ||
   p === "/api/notify";
 
+/** Rodzaje `/api/notify`, po których notatki bez wektora mogą leżeć poza oknem ostatnich numerów (EmbedLoop). */
+const FULL_SCAN_KINDS = new Set(["sync", "backfill", "status", "automemory"]);
+
 /** Termin nonce'a workera: w testach krótszy (HIPOKAMP_AUTH_TTL_MS tylko w katalogu „hipokamp-test”). */
 const authTtl = () => {
   const t = Number(process.env.HIPOKAMP_AUTH_TTL_MS);
@@ -347,6 +350,9 @@ export function createServer(deps: ServerDeps) {
       if (req.method !== "GET" && req.method !== "HEAD" && origin?.toLowerCase() !== `http://${host}`)
         return bad("zapis z podglądu wymaga nagłówka Origin", 403);
     }
+    // hook = sesja pracuje: model zapytań gotowy na następny prompt (T-65; najwyżej raz na minutę, zob. touch());
+    // dopiero po uwierzytelnieniu, żeby obce żądanie z 401 nie ładowało modelu
+    if (p.startsWith("/api/hook/") || p.startsWith("/api/context/")) embedder?.touch();
 
     // podgląd sprawdza przy starcie, czy ma ciasteczko (401 wyżej = ekran z instrukcją `hipokamp open`)
     if (p === "/api/viewer") return json({ ok: true, via: ctx.auth ? "key" : "cookie" });
@@ -369,6 +375,9 @@ export function createServer(deps: ServerDeps) {
         ...lagHealth(),
         // ścieżka promptu: mediana i p95 etapów (embedding, FTS, wektory, ranking) z ostatnich 200 przypomnień
         promptPathMs: promptProfile(),
+        // wektor zapytania z ostatnich 200 zapytań: całość i składniki z wątku (kolejka, ładowanie, liczenie), tokeny,
+        // zimne starty, spóźnione i timeouty od startu workera (T-65); null bez próbek
+        queryEmbedMs: embedder?.queryStats() ?? null,
         pendingJobs: (repo.db.query("SELECT COUNT(*) c FROM jobs WHERE status IN ('pending','running')").get() as { c: number })
           .c,
       });
@@ -612,7 +621,9 @@ export function createServer(deps: ServerDeps) {
     }
 
     if (p === "/api/notify" && req.method === "POST") {
-      deps.embedLoop.notify();
+      // notatki spoza okna ostatnich własnych numerów (sync, backfill, przywrócenie z archiwum): pełny przegląd wektorów
+      const kind = String(((await req.json().catch(() => null)) as { kind?: unknown } | null)?.kind ?? "");
+      deps.embedLoop.notify({ full: FULL_SCAN_KINDS.has(kind) });
       setTimeout(() => pollNewObservations(repo), 50);
       return json({ ok: true });
     }

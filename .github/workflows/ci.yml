@@ -1,0 +1,42 @@
+# CI: lint, typecheck i testy, jak lokalnie `bun run lint && bun run typecheck && bun test`.
+# Testy są hermetyczne: bez sieci poza 127.0.0.1, bez modelu wektorów, dane w katalogu tymczasowym (scripts/ci-env.ts).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Test environment (HIPOKAMP_HOME, CLAUDE_CONFIG_DIR, port, no worker)
+        run: bun scripts/ci-env.ts
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Tests
+        run: bun test

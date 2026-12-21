@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { freePort } from "./fixtures/port.ts";
 
 const CHILD = "HIPOKAMP_INTEGRITY_CHILD";
 
@@ -39,7 +40,7 @@ if (!process.env[CHILD]) {
           CODEX_HOME: join(home, "codex"),
           CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),
           HIPOKAMP_NO_WORKER: "1",
-          HIPOKAMP_PORT: "47994",
+          HIPOKAMP_PORT: String(freePort()),
           [CHILD]: "1",
         },
       });
@@ -2302,7 +2303,18 @@ if (!process.env[CHILD]) {
               timestamp: ts(),
               message: {
                 role: "assistant",
-                content: [{ type: "tool_use", id, name: "Bash", input: { command: `grep -rn wzorzec${turn}` } }],
+                // pierwsze narzędzie tury zmienia plik spoza katalogu tymczasowego (ścieżki z temp digest pomija):
+                // ingest liczy jego odcisk przed transakcją zapisu (sam odczyt pliku repo)
+                content: [
+                  k === 0
+                    ? {
+                        type: "tool_use",
+                        id,
+                        name: "Edit",
+                        input: { file_path: join(import.meta.dir, "..", "package.json"), old_string: "a", new_string: "b" },
+                      }
+                    : { type: "tool_use", id, name: "Bash", input: { command: `grep -rn wzorzec${turn}` } },
+                ],
               },
             }),
             JSON.stringify({
@@ -2331,8 +2343,8 @@ if (!process.env[CHILD]) {
       writeFileSync(path, `${lines.join("\n")}\n`);
     }
 
-    test("nadrabianie: okna po 1 MB z oddechem, ten sam wynik co jeden przebieg", async () => {
-      const { catchUp, catchUpSliced } = await import("../src/worker/catchup.ts");
+    test("nadrabianie w osobnym wątku: pętla zdarzeń nie stoi, ten sam wynik co przebieg synchroniczny", async () => {
+      const { catchUp, catchUpInThread, catchUpThreadsStarted } = await import("../src/worker/catchup.ts");
       const { utimesSync } = await import("node:fs");
       const dir = join(claudeDir(), "projects", "D--duzy-projekt");
       mkdirSync(dir, { recursive: true });
@@ -2346,10 +2358,23 @@ if (!process.env[CHILD]) {
         }
         const sliced = freshRepo();
         const probe = loopTicks();
-        const a = await catchUpSliced(sliced);
-        const { ticks } = probe.stop();
-        // 3 pliki po 1,6 MB: co najmniej dwa okna na plik, oddech po każdym oknie i po każdym pliku
+        // zapisy z wątku głównego w trakcie przebiegu (jak hooki workera): czekają na blokadę zapisu synchronicznie,
+        // więc transakcje wątku nadrabiania muszą być krótkie (digest i odciski plików liczone przed transakcją)
+        let writeMaxMs = 0;
+        let writes = 0;
+        const writer = setInterval(() => {
+          const t = performance.now();
+          setMeta(sliced.db, "test_zapis_obok", String(writes++));
+          writeMaxMs = Math.max(writeMaxMs, performance.now() - t);
+        }, 5);
+        const a = await catchUpInThread({}, sliced.db.filename);
+        clearInterval(writer);
+        const { ticks, maxGapMs } = probe.stop();
+        // 3 pliki po 1,6 MB (co najmniej dwa okna na plik) czyta i zapisuje wątek: pętla tyka przez cały przebieg
         expect(ticks).toBeGreaterThanOrEqual(6);
+        expect(maxGapMs).toBeLessThan(200);
+        expect(writes).toBeGreaterThan(3);
+        expect(writeMaxMs).toBeLessThan(200);
         expect(a.files).toBeGreaterThanOrEqual(3);
         for (let i = 0; i < 3; i++) expect(sliced.getSession(`11111111-2222-4333-8444-00000000000${i}`)).toBeTruthy();
         expect(a.inserted).toBeGreaterThan(30);
@@ -2361,8 +2386,27 @@ if (!process.env[CHILD]) {
             (x) => x.title,
           );
         expect(titles(sliced)).toEqual(titles(whole));
-        // drugi przebieg niczego nie dokłada (offsety w bazie)
-        expect((await catchUpSliced(sliced)).inserted).toBe(0);
+        // odciski zmienionego pliku policzone (przed transakcją) i zapisane z notatkami
+        expect(
+          (sliced.db.query("SELECT COUNT(*) c FROM observations WHERE fingerprints LIKE '%package.json%'").get() as { c: number })
+            .c,
+        ).toBeGreaterThan(0);
+        // drugi przebieg (ten sam wątek, bez nowego Worker) niczego nie dokłada (offsety w bazie)
+        const threads = catchUpThreadsStarted();
+        expect((await catchUpInThread({}, sliced.db.filename)).inserted).toBe(0);
+        expect(catchUpThreadsStarted()).toBe(threads);
+        // wątek kończy się bez odpowiedzi: obietnica odrzucona, a następny przebieg stawia zwykły wątek od nowa
+        const silent = file("nadrabianie-bez-odpowiedzi.ts");
+        writeFileSync(silent, "process.exit(0);\n");
+        await expect(catchUpInThread({}, sliced.db.filename, Bun.pathToFileURL(silent).href)).rejects.toThrow("bez wyniku");
+        // wątek z wyjątkiem poza obsługą wiadomości (onerror): też odrzucenie, nie wiszenie
+        const broken = file("nadrabianie-wyjatek.ts");
+        writeFileSync(broken, 'throw new Error("zepsuty wątek");\n');
+        await expect(catchUpInThread({}, sliced.db.filename, Bun.pathToFileURL(broken).href)).rejects.toThrow(
+          "wątek nadrabiania",
+        );
+        expect((await catchUpInThread({}, sliced.db.filename)).inserted).toBe(0);
+        expect(catchUpThreadsStarted()).toBe(threads + 3);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -2526,6 +2570,26 @@ if (!process.env[CHILD]) {
         await emb.embed([q2], "query", { timeoutMs: 50 });
         expect(performance.now() - t).toBeLessThan(50);
         expect((await bulk).length).toBe(128);
+        // T-65: wektory nowych notatek idą osobnym wątkiem, więc zapytanie nie czeka na ich kawałek
+        // (dawniej wspólny wątek: kawałek długiej notatki bge-m3 na CPU ok. 0,9 s przed każdym zapytaniem)
+        await emb.embed(["rozgrzewka notatek"], "passage");
+        const notes = emb.embed(
+          Array.from({ length: 60 }, (_, i) => `nowa notatka ${i}`),
+          "passage",
+        );
+        await Bun.sleep(100);
+        t = performance.now();
+        await emb.embed(["zapytanie w trakcie wektorów notatek"], "query", { timeoutMs: 600 });
+        expect(performance.now() - t).toBeLessThan(400);
+        expect((await notes).length).toBe(60);
+        // statystyki zapytań: czasy z wątku, zimny start pierwszego zapytania, jeden timeout i jedno spóźnione
+        const st = emb.queryStats() as any;
+        expect(st.n).toBeGreaterThanOrEqual(3);
+        expect(st.timeouts).toBe(1);
+        expect(st.late).toBe(1);
+        expect(st.cold).toBeGreaterThanOrEqual(1);
+        expect(st.waitMs.p50).toBeLessThan(100);
+        expect(st.runMs.max).toBeGreaterThanOrEqual(30);
       } finally {
         // odrzucenie po dispose() nie może wypaść jako nieobsłużone w następnym teście
         bulk?.catch(() => {});
@@ -2534,12 +2598,13 @@ if (!process.env[CHILD]) {
       // wątek, który stoi w liczeniu dłużej niż próg swojej roli: zlecenie dostaje błąd, następne idzie nowym wątkiem;
       // po trzech porzuceniach w godzinie rola jest wyłączona (szybki błąd zamiast kolejnych wątków z modelem)
       const hung = new ThreadEmbedder(cfg, { hangMs: 300, bulkHangMs: 300 });
-      // krótkie teksty to jeden kawałek (budżet znaków): n × 40 ms synchronicznie w wątku
-      const block = (n: number, mode: "query" | "bulk" = "query") =>
+      // krótkie teksty to jeden kawałek (budżet znaków): n × 40 ms synchronicznie w wątku; wiele zapytań w jednym
+      // zleceniu to też jeden kawałek (wątek zapytań), wektory notatek idą wątkiem notatek
+      const block = (n: number, mode: "query" | "bulk" | "notatki" = "query") =>
         hung.embed(
           Array.from({ length: n }, (_, i) => `n${i}`),
-          "passage",
-          { mode },
+          mode === "query" ? "query" : "passage",
+          { mode: mode === "bulk" ? "bulk" : "query" },
         );
       try {
         const t = performance.now();
@@ -2547,10 +2612,14 @@ if (!process.env[CHILD]) {
         expect(performance.now() - t).toBeLessThan(2500);
         const [v] = await hung.embed(["po porzuceniu"], "query");
         expect(v.length).toBe(cfg.dims);
-        // wątek masowy ma własny próg i licznik porzuceń
+        // wątek masowy i wątek notatek mają własne progi i liczniki porzuceń
         await expect(block(64, "bulk")).rejects.toThrow("nie odpowiada");
         expect(hung.bulkDisabled).toBe(false);
+        for (let i = 0; i < 3; i++) await expect(block(20, "notatki")).rejects.toThrow("nie odpowiada");
+        expect(hung.disabled.notatki).toContain("wyłączony do restartu workera");
         expect(hung.disabled.zapytania).toBeUndefined();
+        // wątek notatek wyłączony: wektory notatek wracają do wątku zapytań
+        expect((await hung.embed(["notatka po wyłączeniu wątku notatek"], "passage")).length).toBe(1);
         await expect(block(20)).rejects.toThrow("nie odpowiada");
         await expect(block(20)).rejects.toThrow("nie odpowiada");
         expect(hung.disabled.zapytania).toContain("wyłączony do restartu workera");
@@ -2601,7 +2670,7 @@ if (!process.env[CHILD]) {
       const statusLine = async () => {
         const p = Bun.spawn([process.execPath, "src/cli.ts", "status"], {
           cwd: join(import.meta.dir, ".."),
-          env: { ...(process.env as Record<string, string>), HIPOKAMP_HOME: home, HIPOKAMP_PORT: "47989" },
+          env: { ...(process.env as Record<string, string>), HIPOKAMP_HOME: home, HIPOKAMP_PORT: String(freePort()) },
           stdout: "pipe",
           stderr: "pipe",
         });

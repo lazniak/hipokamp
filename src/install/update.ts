@@ -8,8 +8,10 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, paths } from "../config.ts";
+import { winPowerShellEnv } from "../util/winps.ts";
 import { ensureWorker, type Health, portOpen, probeWorker } from "../worker/client.ts";
-import { backup, type Log, registerPlugin, sh, writePluginFiles } from "./install.ts";
+import { installAutostart } from "./harness.ts";
+import { backup, type Log, readState, registerPlugin, sh, writePluginFiles } from "./install.ts";
 import { CODE_REPO, git, gitCheckout, LIVE_BRANCHES, marketplaceDir, pluginCacheCurrent, samePath } from "./live.ts";
 import { ensureNative } from "./native.ts";
 
@@ -99,7 +101,7 @@ function bunCommandLines(): string[] {
         "-Command",
         "Get-CimInstance Win32_Process -Filter \"Name LIKE 'bun%'\" | ForEach-Object { $_.CommandLine }",
       ],
-      { encoding: "utf8", windowsHide: true, timeout: 15_000 },
+      { encoding: "utf8", windowsHide: true, timeout: 15_000, env: winPowerShellEnv() },
     );
     return (r.stdout ?? "").split(/\r?\n/).filter((l) => l.trim());
   }
@@ -275,6 +277,17 @@ export async function finishUpdate(o: {
     if (!r.ok) log(`BŁĄD: ${r.error}`);
     ok = r.ok;
   }
+  // migracje nowej wersji od razu tutaj, a nie przy pierwszym zapisie hooka albo serwera MCP (migracja 9 buduje indeksy
+  // na całej bazie: inne procesy czekałyby na blokadę zapisu w terminie hooka)
+  try {
+    const { openDb } = await import("../db/db.ts");
+    openDb({ busyRetryMs: 15_000 }).close();
+    log("baza: migracje aktualne");
+  } catch (e) {
+    log(`UWAGA: migracja bazy nie przeszła (${String(e).slice(0, 200)}); zrobi ją worker po restarcie`);
+  }
+  // zadanie Harmonogramu od nowa (zmiany ustawień, np. priorytet), tylko gdy założył je `hipokamp install`
+  if (process.platform === "win32" && readState().autostart === true) installAutostart({ dryRun: false, log });
   const w = await (o.restart ?? (() => restartWorker()))();
   log(w ? "worker działa na nowym kodzie" : "BŁĄD: worker nie wstał: hipokamp logs");
   if (!w) ok = false;

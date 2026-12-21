@@ -7,12 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
 import { authed, authedPost, viewerFetch } from "./fixtures/auth.ts";
+import { freePort } from "./fixtures/port.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const home = mkdtempSync(join(tmpdir(), "hipokamp-test-"));
 const claude = join(home, "claude");
 mkdirSync(join(claude, "projects"), { recursive: true });
-const PORT = 47996;
+const PORT = freePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 const env: Record<string, string> = {
   ...(process.env as Record<string, string>),
@@ -658,8 +659,10 @@ describe("worker", () => {
 // synchronicznie na 200 ms na tekst, jak ONNX. Na wątku głównym partia 16 notatek to 3,2 s przestoju workera.
 describe("wątek embeddingów", () => {
   const home2 = mkdtempSync(join(tmpdir(), "hipokamp-test-"));
-  const PORT2 = 47995;
-  const BASE2 = `http://127.0.0.1:${PORT2}`;
+  // port bierzemy tuż przed startem workera: wzięty przy zbieraniu testów wracał do puli efemerycznej na czas
+  // poprzednich grup i mógł go zająć dowolny wychodzący socket
+  let PORT2 = 0;
+  let BASE2 = "";
   let w2: Subprocess | undefined;
   const timed = async (path: string, init?: RequestInit, auth = false) => {
     const t = performance.now();
@@ -671,6 +674,8 @@ describe("wątek embeddingów", () => {
   beforeAll(async () => {
     mkdirSync(join(home2, "claude", "projects"), { recursive: true });
     writeFileSync(join(home2, "config.json"), JSON.stringify({ embed: { enabled: true }, backup: { enabled: false } }));
+    PORT2 = freePort();
+    BASE2 = `http://127.0.0.1:${PORT2}`;
     w2 = Bun.spawn([process.execPath, join(ROOT, "src", "worker", "main.ts")], {
       env: {
         ...env,
@@ -701,7 +706,7 @@ describe("wątek embeddingów", () => {
     } catch {}
   });
 
-  test("liczenie wektorów nie zatrzymuje pętli, a zapytania mają pierwszeństwo przed partią notatek", async () => {
+  test("liczenie wektorów nie zatrzymuje pętli, a zapytania nie czekają na partię notatek", async () => {
     // 32 notatki bez wektora: 6,4 s liczenia w wątku (dwie partie po 16)
     for (let i = 0; i < 32; i++) {
       const { res: r } = await authed(home2, BASE2, "/api/remember", {
@@ -724,7 +729,7 @@ describe("wątek embeddingów", () => {
       health.push(h.ms);
       const s = await timed("/api/stats");
       if (s.body.missingVectors === 0) break;
-      // zapytanie w trakcie liczenia partii: czeka najwyżej na jeden kawałek (jedna notatka), nie na całą partię
+      // zapytanie w trakcie liczenia partii: wektory notatek liczy osobny wątek, więc nie czeka ani na kawałek (T-65)
       if (i % 3 === 0) search.push((await timed(`/api/search?q=${encodeURIComponent(`wektory w wątku ${i}`)}&limit=5`)).ms);
       // hook promptu: wektor zapytania najwyżej 600 ms, potem sam FTS z adnotacją; całość w budżecie hooka
       if (i % 3 === 1) {
@@ -760,6 +765,10 @@ describe("wątek embeddingów", () => {
     expect(h.eventLoopLagMaxMs).toBeLessThan(1000);
     expect(h.eventLoopStalls).toBe(0);
     expect(h.backgroundTasks["wektory: liczenie"].runs).toBeGreaterThanOrEqual(2);
+    // czasy wektora zapytania z wątku: zapytania nie stały w kolejce za wektorami notatek (dawniej do 200 ms na kawałek)
+    expect(h.queryEmbedMs.n).toBeGreaterThanOrEqual(4);
+    expect(h.queryEmbedMs.waitMs.p95).toBeLessThan(150);
+    expect(h.queryEmbedMs.runMs.p50).toBeGreaterThanOrEqual(150);
     // wynik wyszukiwania korzysta z wektorów z wątku
     const hits = (await timed(`/api/search?q=${encodeURIComponent("Notatka 7: worker liczy wektory w osobnym wątku")}&limit=3`))
       .body;
@@ -771,14 +780,18 @@ describe("wątek embeddingów", () => {
 // więc limit liczony osobno dla każdego wywołania dawał przy wolnym modelu 2 × 600 ms zamiast 600 ms.
 describe("limit wektora w hooku promptu", () => {
   const home3 = mkdtempSync(join(tmpdir(), "hipokamp-test-"));
-  const PORT3 = 47988;
-  const BASE3 = `http://127.0.0.1:${PORT3}`;
+  // port bierzemy tuż przed startem workera: wzięty przy zbieraniu testów wracał do puli efemerycznej na czas
+  // poprzednich grup i mógł go zająć dowolny wychodzący socket
+  let PORT3 = 0;
+  let BASE3 = "";
   let w3: Subprocess | undefined;
   const health3 = async () => (await viewerFetch(home3, BASE3, "/api/health")).json() as Promise<any>;
 
   beforeAll(async () => {
     mkdirSync(join(home3, "claude", "projects"), { recursive: true });
     writeFileSync(join(home3, "config.json"), JSON.stringify({ embed: { enabled: true }, backup: { enabled: false } }));
+    PORT3 = freePort();
+    BASE3 = `http://127.0.0.1:${PORT3}`;
     w3 = Bun.spawn([process.execPath, join(ROOT, "src", "worker", "main.ts")], {
       env: {
         ...env,

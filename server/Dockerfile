@@ -1,6 +1,6 @@
 # Hub synchronizacji hipokampa (docs/SYNC.md). Obraz ma tylko dwa pliki z repo: src/sync/server.ts i protocol.ts,
 # bez zależności npm. Kontekst budowania = korzeń repo (docker-compose.yml: context ./app).
-FROM oven/bun:1.3-alpine
+FROM oven/bun:1.4-alpine
 
 WORKDIR /app
 COPY src/sync/server.ts src/sync/protocol.ts ./src/sync/

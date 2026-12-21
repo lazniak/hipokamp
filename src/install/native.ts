@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { HooksMode } from "../config.ts";
 import { hookTsOf, nativeHookPath, nativeSmoke } from "../hooks/modes.ts";
+import { winPowerShellEnv } from "../util/winps.ts";
 
 type Log = (m: string) => void;
 
@@ -66,7 +67,15 @@ export function ensureNative(o: {
     return before.ok;
   }
   log(`natywny hook: ${why}; buduję (${script.join(" ")})`);
-  const r = spawnSync(script[0], script.slice(1), { cwd: repo, encoding: "utf8", windowsHide: true, timeout: 600_000 });
+  // Windows PowerShell 5.1 (gdy nie ma pwsh) ze swoim PSModulePath, nie z pwsh 7 rodzica (T-68)
+  const winPs = /(^|[\\/])powershell(\.exe)?$/i.test(script[0]);
+  const r = spawnSync(script[0], script.slice(1), {
+    cwd: repo,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 600_000,
+    ...(winPs ? { env: winPowerShellEnv() } : {}),
+  });
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim();
   const after = smoke();
   if (r.status === 0 && after.ok) {

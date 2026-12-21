@@ -12,6 +12,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { winPowerShellEnv } from "../util/winps.ts";
 import { portOpen } from "./client.ts";
 
 /** Zapas na zegar i zaokrąglenia czasu utworzenia procesu (ps: pełne sekundy). */
@@ -43,6 +44,7 @@ export function processInfo(pid: number): ProcessInfo | null {
         encoding: "utf8",
         windowsHide: true,
         timeout: 15_000,
+        env: winPowerShellEnv(),
       },
     );
     try {

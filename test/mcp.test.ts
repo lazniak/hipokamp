@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { RECALL_TRIGGERS } from "../src/mcp/tools.ts";
+import { freePort } from "./fixtures/port.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const home = mkdtempSync(join(tmpdir(), "hipokamp-test-"));
@@ -13,7 +14,7 @@ const env: Record<string, string> = {
   ...(process.env as Record<string, string>),
   HIPOKAMP_HOME: home,
   HIPOKAMP_NO_WORKER: "1",
-  HIPOKAMP_PORT: "47998",
+  HIPOKAMP_PORT: String(freePort()),
   CLAUDE_MEM_DB: join(home, "brak-claude-mem.db"),
 };
 let ids: { project: string; projDir: string; a: number; b: number; c: number; s: number };
