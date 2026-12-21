@@ -13,7 +13,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statS
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { winPowerShellEnv } from "../util/winps.ts";
-import { parseSddl } from "./keyacl.ts";
+import { isSid, parseSddl } from "./keyacl.ts";
 import { TICKET_TTL_MS } from "./viewer-auth.ts";
 
 /** Podkatalog stanu na pliki przekierowania. */
@@ -129,9 +129,9 @@ export let lastAclError = "";
  * bo dziedziczy z prywatnego katalogu.
  */
 export function privateAcl(acl: SecInfo, sid: string, dir = true): boolean {
-  if (!acl?.owner || (acl.owner !== sid && !ADMIN_SIDS.includes(acl.owner))) return false;
+  if (!acl?.owner || (!isSid(acl.owner, sid) && !ADMIN_SIDS.includes(acl.owner))) return false;
   const allow = acl.aces.filter((a) => a.type === "A");
-  if (!allow.length || allow.some((a) => a.sid !== sid && !SYSTEM_SIDS.includes(a.sid))) return false;
+  if (!allow.length || allow.some((a) => !isSid(a.sid, sid) && !SYSTEM_SIDS.includes(a.sid))) return false;
   return !dir || (acl.protected && !acl.aces.some((a) => a.flags.includes("ID")));
 }
 
@@ -162,7 +162,7 @@ export async function privateDir(stateDir: string): Promise<string | null> {
     const before = await readAcl(dir);
     if (privateAcl(before, sid)) return dir;
     // obcy właściciel może zmienić ACL po naszym icacls: tylko link, bez pliku
-    if (before?.owner && before.owner !== sid && !ADMIN_SIDS.includes(before.owner))
+    if (before?.owner && !isSid(before.owner, sid) && !ADMIN_SIDS.includes(before.owner))
       return fail(`state/open ma obcego właściciela (${before.owner})`);
     const icacls = join(SYS32, "icacls.exe");
     const g = await run(icacls, [dir, "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);

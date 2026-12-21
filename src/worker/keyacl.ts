@@ -148,6 +148,35 @@ export function parseSddl(text: string): { protected: boolean; aces: Ace[] } | n
   return { protected: m[1].includes("P"), aces };
 }
 
+/**
+ * Czy SID z SDDL to konto `me`. Wbudowanego Administratora (RID 500) Windows zapisuje skrótem `LA`, a `whoami` pełnym
+ * SID-em (T-69: runner GitHuba działa na takim koncie). Skrót oznacza konto lokalne, więc dla domenowego RID 500 `LA`
+ * to lokalny Administrator: i tak należy do Administratorów, którzy mogą przejąć plik.
+ */
+export function isSid(aceSid: string, me: string): boolean {
+  return aceSid === me || (aceSid === "LA" && /^S-1-5-21-\d+-\d+-\d+-500$/.test(me));
+}
+
+/** Skróty SDDL częstych kont na pełny SID (`icacls /remove` skrótów nie zna). */
+const SDDL_ALIASES: Record<string, string> = {
+  SY: "S-1-5-18",
+  BA: "S-1-5-32-544",
+  BU: "S-1-5-32-545",
+  AU: "S-1-5-11",
+  IU: "S-1-5-4",
+  NU: "S-1-5-2",
+  SU: "S-1-5-6",
+  AN: "S-1-5-7",
+  LS: "S-1-5-19",
+  NS: "S-1-5-20",
+  BG: "S-1-5-32-546",
+  PU: "S-1-5-32-547",
+  BO: "S-1-5-32-551",
+  AC: "S-1-15-2-1",
+  OW: "S-1-3-4",
+  WD: "S-1-1-0",
+};
+
 export interface AclState {
   ok: boolean;
   detail: string;
@@ -160,12 +189,12 @@ export interface AclState {
 export function judgeDacl(acl: { protected: boolean; aces: Ace[] } | null, sid: string): AclState {
   if (!acl) return { ok: false, detail: "nie umiem odczytać ACL (SDDL)" };
   const allow = acl.aces.filter((a) => a.type === "A");
-  const others = allow.filter((a) => a.sid !== sid);
+  const others = allow.filter((a) => !isSid(a.sid, sid));
   const inherited = acl.aces.some((a) => a.flags.includes("ID"));
   const ok = allow.length > 0 && !others.length && !inherited && acl.protected;
   if (ok) return { ok, detail: "tylko bieżący użytkownik" };
   const list = acl.aces.map(
-    (a) => `${a.sid === sid ? "ty" : a.sid}:${a.type}:${a.rights}${a.flags.includes("ID") ? "(dziedziczony)" : ""}`,
+    (a) => `${isSid(a.sid, sid) ? "ty" : a.sid}:${a.type}:${a.rights}${a.flags.includes("ID") ? "(dziedziczony)" : ""}`,
   );
   return {
     ok,
@@ -189,18 +218,23 @@ export function checkKeyAcl(file: string, budgetMs = DEFAULT_BUDGET_MS): AclStat
 function checkWin(file: string, dl: Deadline): AclState {
   const who = currentSid(dl);
   if ("why" in who) return noSid(who.why);
-  const sid = who.sid;
+  const acl = readDacl(file, dl);
+  return "why" in acl ? { ok: false, detail: acl.why } : judgeDacl(acl.dacl, who.sid);
+}
+
+/** DACL pliku z `icacls /save` albo powód, dla którego nie da się jej odczytać. */
+function readDacl(file: string, dl: Deadline): { dacl: ReturnType<typeof parseSddl> } | { why: string } {
   // zrzut ACL obok klucza (katalog stanu tylko dla użytkownika), unikalna nazwa, zawsze sprzątany
   const out = join(dirname(file), `.acl-${process.pid}-${randomBytes(4).toString("hex")}.tmp`);
   try {
     const r = run(ICACLS, [file, "/save", out], dl);
-    if (!r) return { ok: false, detail: "icacls /save: limit czasu" };
-    if (r.status !== 0) return { ok: false, detail: `icacls /save: kod ${r.status ?? "?"}` };
+    if (!r) return { why: "icacls /save: limit czasu" };
+    if (r.status !== 0) return { why: `icacls /save: kod ${r.status ?? "?"}` };
     const raw = readFileSync(out);
     // icacls zapisuje UTF-16LE (bez BOM)
-    return judgeDacl(parseSddl(raw.toString(raw[1] === 0 ? "utf16le" : "utf8")), sid);
+    return { dacl: parseSddl(raw.toString(raw[1] === 0 ? "utf16le" : "utf8")) };
   } catch (e) {
-    return { ok: false, detail: String(e) };
+    return { why: String(e) };
   } finally {
     try {
       unlinkSync(out);
@@ -210,8 +244,8 @@ function checkWin(file: string, dl: Deadline): AclState {
 
 /**
  * ACL klucza tylko dla bieżącego użytkownika. Windows: najpierw jawne pełne prawo dla użytkownika (po SID), dopiero
- * potem zdjęcie dziedziczenia, więc nieudany pierwszy krok nie zostawia pliku bez dostępu; gdy po zmianie klucza nie
- * da się przeczytać, dziedziczenie wraca (`/reset`). Wszystko w jednym terminie `budgetMs`.
+ * potem zdjęcie dziedziczenia i jawnych wpisów innych kont, więc nieudany pierwszy krok nie zostawia pliku bez
+ * dostępu; gdy po zmianie klucza nie da się przeczytać, dziedziczenie wraca (`/reset`). Wszystko w jednym terminie `budgetMs`.
  */
 export function hardenKey(file: string, budgetMs = DEFAULT_BUDGET_MS): AclState {
   if (!WIN) {
@@ -232,6 +266,20 @@ export function hardenKey(file: string, budgetMs = DEFAULT_BUDGET_MS): AclState 
     // bez terminu: przywrócenie dostępu ważniejsze niż czas hooka, a /reset na jednym pliku to kilkadziesiąt ms
     spawnSync(ICACLS, [file, "/reset"], { windowsHide: true, timeout: 5000 });
     return { ok: false, detail: "po zmianie ACL klucz był nieczytelny, przywrócono dziedziczenie" };
+  }
+  // jawne wpisy innych kont (konto administratora dostaje SYSTEM i Administratorów przy tworzeniu pliku) zostają po
+  // /inheritance:r, więc zdejmujemy je osobno (T-69). Nasz wpis już jest, dostęp do klucza nie znika
+  const acl = readDacl(file, dl);
+  if ("why" in acl) return { ok: false, detail: acl.why };
+  const others = (acl.dacl?.aces ?? []).filter((a) => a.type === "A" && !isSid(a.sid, sid));
+  if (!others.length) return judgeDacl(acl.dacl, sid);
+  const sids = [...new Set(others.map((a) => SDDL_ALIASES[a.sid] ?? a.sid))].filter((s) => s.startsWith("S-1-"));
+  if (sids.length) {
+    const rm = run(ICACLS, [file, "/remove:g", ...sids.map((s) => `*${s}`)], dl);
+    if (!rm) return { ok: false, detail: "icacls /remove: limit czasu" };
+    // jeden SID bez konta (usunięte konto, plik z innej maszyny) przerywa całe polecenie: wtedy każdy osobno. Co
+    // zostanie, pokaże checkWin niżej
+    if (rm.status !== 0 && sids.length > 1) for (const s of sids) run(ICACLS, [file, "/remove:g", `*${s}`], dl);
   }
   return checkWin(file, dl);
 }

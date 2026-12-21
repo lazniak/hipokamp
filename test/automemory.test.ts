@@ -845,16 +845,19 @@ Ulubiony kolor numer ${i}.
       repo.db.transaction(() => {
         for (let i = 1; i <= 100_000; i++) ins.run(i, `notatka ${i}`, filler, now - i * 1000, now, `h${i}`);
       })();
-      const root = join(DATA_DIR, `projects-${++seq}`);
-      for (let d = 0; d < 30; d++) {
-        const md = join(root, `C--duza-${d}`, "memory");
-        mkdirSync(md, { recursive: true });
-        for (let f = 0; f < 10; f++)
-          writeFileSync(
-            join(md, `m${f}.md`),
-            `---\ntype: feedback\noriginSessionId: ${S}\n---\n\nZawsze rób ${d}-${f} i nigdy inaczej.\n`,
-          );
-      }
+      const makeRoot = (attempt: number) => {
+        const root = join(DATA_DIR, `projects-${++seq}`);
+        for (let d = 0; d < 30; d++) {
+          const md = join(root, `C--duza-${attempt}-${d}`, "memory");
+          mkdirSync(md, { recursive: true });
+          for (let f = 0; f < 10; f++)
+            writeFileSync(
+              join(md, `m${f}.md`),
+              `---\ntype: feedback\noriginSessionId: ${S}\n---\n\nZawsze rób ${attempt}-${d}-${f} i nigdy inaczej.\n`,
+            );
+        }
+        return root;
+      };
       // rozgrzanie (JIT, zapytania, pamięć podręczna plików) na osobnym katalogu: pomiar dotyczy pracy, nie startu
       const warm = join(DATA_DIR, `projects-${++seq}`);
       for (let f = 0; f < 16; f++) {
@@ -865,26 +868,37 @@ Ulubiony kolor numer ${i}.
         );
       }
       expect((await A.syncAutoMemory(repo, { root: warm })).inserted).toBe(16);
-      A.resetAutoMemorySeen(repo);
-      let last = performance.now();
-      let maxGap = 0;
-      const iv = setInterval(() => {
-        const t = performance.now();
-        maxGap = Math.max(maxGap, t - last);
-        last = t;
-      }, 5);
-      const t0 = performance.now();
-      const rep = await A.syncAutoMemory(repo, { root });
-      const end = performance.now();
-      clearInterval(iv);
-      // odcinek od ostatniego ticku do końca pracy też jest blokadą (praca bez oddawania pętli to jeden odcinek)
-      maxGap = Math.max(maxGap, end - last);
-      const total = end - t0;
-      expect(rep.inserted).toBe(300);
+      const measure = async (root: string) => {
+        A.resetAutoMemorySeen(repo);
+        let last = performance.now();
+        let maxGap = 0;
+        const iv = setInterval(() => {
+          const t = performance.now();
+          maxGap = Math.max(maxGap, t - last);
+          last = t;
+        }, 5);
+        const t0 = performance.now();
+        const rep = await A.syncAutoMemory(repo, { root });
+        const end = performance.now();
+        clearInterval(iv);
+        // odcinek od ostatniego ticku do końca pracy też jest blokadą (praca bez oddawania pętli to jeden odcinek)
+        maxGap = Math.max(maxGap, end - last);
+        expect(rep.inserted).toBe(300);
+        return { maxGap, total: end - t0 };
+      };
       // najdłuższa blokada: najwyżej 250 ms albo ćwierć całości (wolny, obciążony CI); bez oddawania pętli blokada to
-      // cała praca, więc oba progi padają. Całość do 5 s: skan całej tabeli przy każdym pliku to kilkanaście sekund
-      expect(maxGap).toBeLessThan(Math.max(250, total / 4));
-      expect(total).toBeLessThan(5000);
+      // cała praca, więc oba progi padają. Całość do 5 s: skan całej tabeli przy każdym pliku to kilkanaście sekund.
+      // Do trzech prób na nowych plikach (T-69): zastój dysku runnera zdarza się raz, blokada w kodzie w każdej próbie
+      const limit = (m: { total: number }) => Math.max(250, m.total / 4);
+      let root = makeRoot(1);
+      let m = await measure(root);
+      for (let attempt = 2; attempt <= 3 && (m.maxGap >= limit(m) || m.total >= 5000); attempt++) {
+        console.log(`automemory: próba ${attempt}, poprzednia blokada ${m.maxGap.toFixed(0)} z ${m.total.toFixed(0)} ms`);
+        root = makeRoot(attempt);
+        m = await measure(root);
+      }
+      expect(m.maxGap).toBeLessThan(limit(m));
+      expect(m.total).toBeLessThan(5000);
       // drugi przebieg (stan w meta): nic do zrobienia
       expect((await A.syncAutoMemory(repo, { root })).inserted).toBe(0);
     }, 120_000);

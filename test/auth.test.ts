@@ -5,9 +5,11 @@
 // koszt na wywołaniu. Część z klientem w osobnym procesie z katalogiem „hipokamp-test” (jak install.test.ts):
 // config.ts zapamiętuje HIPOKAMP_HOME przy imporcie.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { winPowerShellEnv } from "../src/util/winps.ts";
 import {
   authedFetch,
   ChallengeStore,
@@ -132,10 +134,12 @@ if (!process.env[CHILD]) {
         const writer = join(dir, "writer.ts");
         writeFileSync(
           writer,
-          `await Bun.sleep(50);\nrequire("node:fs").writeFileSync(${JSON.stringify(f)}, ${JSON.stringify(`${"ef".repeat(32)}\n`)});\n`,
+          `const fs = require("node:fs");\nconst f = ${JSON.stringify(f)};\nprocess.stdout.write("gotowy");\nfor (let i = 0; i < 1000 && fs.statSync(f).size > 0; i++) await Bun.sleep(5);\nawait Bun.sleep(50);\nfs.writeFileSync(f, ${JSON.stringify(`${"ef".repeat(32)}\n`)});\n`,
         );
+        // pisarz wstaje przed opróżnieniem pliku: start procesu pod obciążeniem trwa dłużej niż 1 s czekania w ensureKey
+        const w = Bun.spawn([process.execPath, writer], { stdout: "pipe", stderr: "ignore" });
+        await w.stdout.getReader().read();
         writeFileSync(f, "");
-        const w = Bun.spawn([process.execPath, writer], { stdout: "ignore", stderr: "ignore" });
         const won = ensureKey(f);
         await w.exited;
         expect(won).toEqual({ key: Buffer.from("ef".repeat(32), "hex"), created: false });
@@ -273,6 +277,50 @@ if (!process.env[CHILD]) {
         rmSync(dir, { recursive: true, force: true });
       }
     }, 30_000);
+
+    test.skipIf(process.platform !== "win32")(
+      "ACL klucza: jawne wpisy innych kont znikają (T-69)",
+      () => {
+        const dir = mkdtempSync(join(tmpdir(), "hipokamp-test-acl-"));
+        try {
+          const f = join(dir, "state", "worker.key");
+          const { key } = ensureKey(f);
+          // jawne wpisy (konto administratora dostaje je przy tworzeniu pliku): /inheritance:r ich nie zdejmuje
+          const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+          const g = spawnSync(icacls, [f, "/grant", "*S-1-5-18:F", "*S-1-5-32-544:F", "*S-1-1-0:R"], { windowsHide: true });
+          expect(g.status).toBe(0);
+          expect(hardenKey(f)).toEqual({ ok: true, detail: "tylko bieżący użytkownik" });
+          expect(readKey(f)?.equals(key)).toBe(true);
+          // wpis konta, którego nie ma (icacls odrzuca całe polecenie): pozostałe obce wpisy i tak znikają
+          const ps = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+          const cmd =
+            "$p=$env:HIPOKAMP_ACL_PATH; $a=[IO.File]::GetAccessControl($p); $s=$a.GetSecurityDescriptorSddlForm('Access'); " +
+            "$a.SetSecurityDescriptorSddlForm($s+'(A;;FR;;;S-1-5-21-1-2-3-1234)(A;;FR;;;WD)','Access'); [IO.File]::SetAccessControl($p,$a)";
+          const set = spawnSync(ps, ["-NoProfile", "-NonInteractive", "-Command", cmd], {
+            windowsHide: true,
+            env: { ...winPowerShellEnv(), HIPOKAMP_ACL_PATH: f },
+          });
+          expect(set.status).toBe(0);
+          expect(checkKeyAcl(f).detail).toContain("WD:"); // wpisy naprawdę są na pliku
+          const st = hardenKey(f);
+          expect(st.detail).not.toContain("WD:");
+          expect(readKey(f)?.equals(key)).toBe(true);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      30_000,
+    );
+
+    test("ACL z SDDL: wbudowany Administrator (RID 500) zapisany skrótem LA (T-69)", () => {
+      const admin = "S-1-5-21-1111111111-2222222222-3333333333-500";
+      const user = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+      expect(judgeDacl(parseSddl("D:PAI(A;;FA;;;LA)"), admin).ok).toBe(true);
+      expect(judgeDacl(parseSddl("D:PAI(A;;FA;;;LA)"), user).ok).toBe(false);
+      expect(judgeDacl(parseSddl("D:PAI(A;;FA;;;LA)(A;;FA;;;SY)"), admin).ok).toBe(false);
+      // RID kończący się na 500 to inne konto
+      expect(judgeDacl(parseSddl("D:PAI(A;;FA;;;LA)"), "S-1-5-21-1-2-3-1500").ok).toBe(false);
+    });
 
     test("ACL z SDDL (icacls /save): ocena po SID, nie po nazwie konta", () => {
       const me = "S-1-5-21-1111111111-2222222222-3333333333-1001";

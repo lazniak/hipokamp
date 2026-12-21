@@ -17,6 +17,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
+import { isSid } from "../src/worker/keyacl.ts";
 import {
   COOKIE_MAX_AGE_S,
   cookieHeaderOk,
@@ -212,6 +213,13 @@ describe("bilet i ciasteczko (viewer-auth.ts)", () => {
     // obcy wpis zezwalający albo dziedziczenie nadal odrzucone
     expect(privateAcl(parseSecurity(`O:${me}${dacl}(A;;FR;;;AU)`), me)).toBe(false);
     expect(privateAcl(parseSecurity(`O:${me}D:AI(A;OICIID;FA;;;${me})`), me)).toBe(false);
+    // wbudowany Administrator: SDDL pisze go skrótem LA, jako wpis i jako właściciela (T-69)
+    const admin = "S-1-5-21-1-2-3-500";
+    const la = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)";
+    expect(privateAcl(parseSecurity(`O:BAG:SY${la}`), admin)).toBe(true);
+    expect(privateAcl(parseSecurity(`O:LAG:SY${la}`), admin)).toBe(true);
+    expect(privateAcl(parseSecurity(`O:BAG:SY${la}`), me)).toBe(false);
+    expect(privateAcl(parseSecurity(`O:LAG:SY${dacl}`), me)).toBe(false);
   });
 
   test("plik przekierowania: bilet w treści, nie w argv; prywatny katalog; losowe nazwy; sprzątanie po 2 min", async () => {
@@ -227,14 +235,16 @@ describe("bilet i ciasteczko (viewer-auth.ts)", () => {
       expect(file).not.toContain("auth?t=");
       expect(readFileSync(file, "utf8")).toContain(url);
       if (process.platform === "win32") {
-        // pełny SDDL po SID: właściciel to my, katalog bez dziedziczenia, wpisy tylko użytkownik, SYSTEM,
+        // pełny SDDL po SID: właściciel to my albo Administratorzy (proces z podniesionymi prawami), katalog bez dziedziczenia, wpisy tylko użytkownik, SYSTEM,
         // Administratorzy; plik dziedziczy to samo od urodzenia
         const sid = await currentSid();
         if (!sid) throw new Error("brak SID");
         const dacl = await readAcl(open);
-        expect(dacl?.owner).toBe(sid);
+        expect(dacl?.owner === "BA" || isSid(dacl?.owner ?? "", sid)).toBe(true);
         expect(privateAcl(dacl, sid)).toBe(true);
-        expect(dacl!.aces.filter((a) => a.type === "A").every((a) => a.sid === sid || SYSTEM_SIDS.includes(a.sid))).toBe(true);
+        expect(dacl!.aces.filter((a) => a.type === "A").every((a) => isSid(a.sid, sid) || SYSTEM_SIDS.includes(a.sid))).toBe(
+          true,
+        );
         expect(privateAcl(await readAcl(file), sid, false)).toBe(true);
       } else {
         expect(statSync(open).mode & 0o777).toBe(0o700);
